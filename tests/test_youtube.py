@@ -13,6 +13,8 @@ from aiogram.types import CallbackQuery, Message, User
 from app.core.config import Settings
 from app.core.loader import collect_module_commands
 from app.modules.youtube.router import (
+    _file_id_cache,
+    _known_durations,
     build_results_keyboard,
     extract_youtube_query,
     handle_bare_youtube_trigger,
@@ -169,10 +171,11 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(VideoUnavailableError):
                 await service.download_audio("dQw4w9WgXcQ")
 
-    async def test_download_produces_mp3_and_cleanup_removes_temp_dir(self) -> None:
+    async def test_download_produces_m4a_without_transcode_and_cleanup_removes_temp_dir(self) -> None:
         class DownloadYDL:
             def __init__(self, opts: dict[str, Any]) -> None:
                 self._opts = opts
+                self.extract_calls = 0
 
             def __enter__(self) -> DownloadYDL:
                 return self
@@ -181,10 +184,9 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
                 return None
 
             def extract_info(self, _url: str, download: bool = False) -> dict[str, Any]:
+                self.extract_calls += 1
                 if download:
-                    outtmpl = str(self._opts["outtmpl"])
-                    mp3_path = Path(outtmpl.replace("%(ext)s", "mp3"))
-                    mp3_path.write_bytes(b"ID3fake-mp3-data")
+                    raise AssertionError("Should probe once and reuse process_ie_result")
                 return {
                     "id": "dQw4w9WgXcQ",
                     "title": "أنت عمري",
@@ -193,12 +195,20 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
                     "is_live": False,
                 }
 
+            def process_ie_result(self, info: dict[str, Any], download: bool = True) -> dict[str, Any]:
+                if download:
+                    outtmpl = str(self._opts["outtmpl"])
+                    m4a_path = Path(outtmpl.replace("%(ext)s", "m4a"))
+                    m4a_path.write_bytes(b"ftypM4A-fake-audio")
+                return info
+
         service = YouTubeAudioService()
         with patch("app.modules.youtube.service.yt_dlp.YoutubeDL", DownloadYDL):
             audio = await service.download_audio("dQw4w9WgXcQ")
 
         try:
             self.assertTrue(audio.file_path.is_file())
+            self.assertEqual(audio.file_path.suffix, ".m4a")
             self.assertEqual(audio.title, "أنت عمري")
             self.assertEqual(audio.performer, "أم كلثوم")
             self.assertEqual(audio.duration_seconds, 625)
@@ -209,6 +219,14 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
 
 
 class TestYouTubeRouter(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        _file_id_cache.clear()
+        _known_durations.clear()
+
+    def tearDown(self) -> None:
+        _file_id_cache.clear()
+        _known_durations.clear()
+
     async def test_bare_trigger_handler_replies_prompt(self) -> None:
         msg = MagicMock(spec=Message)
         msg.text = "يوت"
@@ -284,8 +302,11 @@ class TestYouTubeRouter(unittest.IsolatedAsyncioTestCase):
         )
 
         status_msg = MagicMock(spec=Message)
+        status_msg.bot = None
         status_msg.edit_text = AsyncMock()
-        status_msg.answer_audio = AsyncMock()
+        sent_msg = MagicMock(spec=Message)
+        sent_msg.audio = MagicMock(file_id="CACHED_FILE_ID_123")
+        status_msg.answer_audio = AsyncMock(return_value=sent_msg)
         status_msg.delete = AsyncMock()
 
         cb = MagicMock(spec=CallbackQuery)
@@ -311,6 +332,16 @@ class TestYouTubeRouter(unittest.IsolatedAsyncioTestCase):
         status_msg.delete.assert_awaited_once()
         mock_service.cleanup.assert_called_once_with(temp_dir)
         self.assertFalse(temp_dir.exists())
+        self.assertEqual(_file_id_cache.get("dQw4w9WgXcQ"), "CACHED_FILE_ID_123")
+
+        # Second request hits file_id cache instantly with zero YouTube download!
+        status_msg.answer_audio.reset_mock()
+        mock_service.download_audio.reset_mock()
+        with patch("app.modules.youtube.router._get_service", return_value=mock_service):
+            await handle_youtube_download(cb, settings=settings)
+
+        mock_service.download_audio.assert_not_awaited()
+        status_msg.answer_audio.assert_awaited_once_with(audio="CACHED_FILE_ID_123")
 
 
 if __name__ == "__main__":

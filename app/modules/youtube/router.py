@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import html
 import logging
+from collections import OrderedDict
 
 from aiogram import F, Router
+from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (
     CallbackQuery,
@@ -18,6 +21,7 @@ from aiogram.types import (
 
 from app.core.config import Settings
 from app.modules.youtube.schemas import (
+    MAX_AUDIO_DURATION_SECONDS,
     BotBlockedError,
     DownloadedAudio,
     VideoTooLongError,
@@ -37,8 +41,36 @@ _TRIGGER_WORD = "يوت"
 _TRIGGER_PREFIX = "يوت "
 _CALLBACK_DOWNLOAD_PREFIX = "yt_dl:"
 _CALLBACK_CANCEL_PREFIX = "yt_cancel:"
+_DOWNLOAD_TIMEOUT_SECONDS = 90
+_FILE_ID_CACHE_MAX = 500
+_KNOWN_DURATIONS_MAX = 300
 
 _service_cache: dict[str | None, YouTubeAudioService] = {}
+_file_id_cache: OrderedDict[str, str] = OrderedDict()
+_known_durations: OrderedDict[str, int] = OrderedDict()
+
+
+def _cache_file_id(video_id: str, file_id: str) -> None:
+    _file_id_cache[video_id] = file_id
+    _file_id_cache.move_to_end(video_id)
+    while len(_file_id_cache) > _FILE_ID_CACHE_MAX:
+        _file_id_cache.popitem(last=False)
+
+
+def _get_cached_file_id(video_id: str) -> str | None:
+    file_id = _file_id_cache.get(video_id)
+    if file_id is not None:
+        _file_id_cache.move_to_end(video_id)
+    return file_id
+
+
+def _remember_duration(video_id: str, duration_seconds: int | None) -> None:
+    if duration_seconds is None:
+        return
+    _known_durations[video_id] = duration_seconds
+    _known_durations.move_to_end(video_id)
+    while len(_known_durations) > _KNOWN_DURATIONS_MAX:
+        _known_durations.popitem(last=False)
 
 
 def _get_service(settings: Settings | None) -> YouTubeAudioService:
@@ -123,6 +155,9 @@ async def handle_youtube_search(
             await status_msg.edit_text("لم أجد نتائج مطابقة لبحثك ❌.")
         return
 
+    for track in tracks:
+        _remember_duration(track.video_id, track.duration_seconds)
+
     keyboard = build_results_keyboard(tracks, requester_id=requester_id)
     safe_query = html.escape(query)
     with contextlib.suppress(TelegramBadRequest):
@@ -189,22 +224,56 @@ async def handle_youtube_download(
     await callback.answer()
     status_msg = callback.message
 
+    # Fast-path 1: Instant delivery if this video was already uploaded to Telegram before.
+    cached_file_id = _get_cached_file_id(video_id)
+    if cached_file_id is not None:
+        try:
+            await status_msg.answer_audio(audio=cached_file_id)
+            with contextlib.suppress(TelegramBadRequest):
+                await status_msg.delete()
+            return
+        except TelegramBadRequest:
+            _file_id_cache.pop(video_id, None)
+
+    # Fast-path 2: Reject known >15m videos immediately without calling yt-dlp.
+    known_duration = _known_durations.get(video_id)
+    if known_duration is not None and known_duration > MAX_AUDIO_DURATION_SECONDS:
+        with contextlib.suppress(TelegramBadRequest):
+            await status_msg.edit_text(
+                "عذراً، المقطع أطول من 15 دقيقة ولا يمكن تحميله ⏱️.",
+                reply_markup=None,
+            )
+        return
+
     with contextlib.suppress(TelegramBadRequest):
         await status_msg.edit_text("جاري التحميل... ⏳", reply_markup=None)
+
+    if status_msg.bot is not None:
+        with contextlib.suppress(Exception):
+            await status_msg.bot.send_chat_action(status_msg.chat.id, ChatAction.UPLOAD_DOCUMENT)
 
     service = _get_service(settings)
     audio: DownloadedAudio | None = None
 
     try:
-        audio = await service.download_audio(video_id)
-        await status_msg.answer_audio(
+        audio = await asyncio.wait_for(
+            service.download_audio(video_id),
+            timeout=_DOWNLOAD_TIMEOUT_SECONDS,
+        )
+        sent = await status_msg.answer_audio(
             audio=FSInputFile(audio.file_path),
             title=audio.title,
             performer=audio.performer,
             duration=audio.duration_seconds,
         )
+        if isinstance(sent, Message) and sent.audio is not None:
+            _cache_file_id(video_id, sent.audio.file_id)
         with contextlib.suppress(TelegramBadRequest):
             await status_msg.delete()
+    except TimeoutError:
+        logger.warning("YouTube download timed out", extra={"video_id": video_id})
+        with contextlib.suppress(TelegramBadRequest):
+            await status_msg.edit_text("استغرق التحميل وقتاً طويلاً جداً، جرّب مقطعاً أقصر ⏱️.")
     except VideoTooLongError:
         with contextlib.suppress(TelegramBadRequest):
             await status_msg.edit_text("عذراً، المقطع أطول من 15 دقيقة ولا يمكن تحميله ⏱️.")

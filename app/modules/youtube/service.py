@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import shutil
+import subprocess
 import tempfile
 import uuid
 from pathlib import Path
@@ -238,56 +239,48 @@ class YouTubeAudioService:
         temp_dir = self._create_temp_dir()
         try:
             staged_cookies = self._stage_cookies(temp_dir, log_diagnostics=True)
-            probe_opts = self._build_base_opts(staged_cookies)
-            probe_opts["skip_download"] = True
 
-            with yt_dlp.YoutubeDL(probe_opts) as ydl:
-                meta = ydl.extract_info(url, download=False)
-
-            if not isinstance(meta, dict):
-                raise VideoUnavailableError("Could not read video metadata.")
-
-            if meta.get("is_live"):
-                raise VideoUnavailableError("Live streams cannot be downloaded.")
-
-            raw_duration = meta.get("duration")
-            duration_seconds = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
-            if duration_seconds is not None and duration_seconds > self._max_duration_seconds:
-                raise VideoTooLongError(
-                    duration_seconds=duration_seconds,
-                    max_seconds=self._max_duration_seconds,
-                )
-
-            # 2) Download best audio and extract to 128kbps MP3 inside the isolated temp directory.
+            # Single YoutubeDL instance: prefer native 128kbps m4a (zero ffmpeg transcode -> ~10x faster on 0.1 vCPU).
             output_template = str(temp_dir / f"{video_id}.%(ext)s")
             dl_opts = self._build_base_opts(staged_cookies)
             dl_opts.update(
                 {
-                    "format": "bestaudio/best",
+                    "format": (
+                        "bestaudio[ext=m4a][filesize<50M]/"
+                        "bestaudio[ext=m4a]/"
+                        "bestaudio[filesize<50M]/"
+                        "bestaudio/best"
+                    ),
                     "outtmpl": output_template,
                     "max_filesize": _MAX_TELEGRAM_AUDIO_BYTES,
-                    "postprocessors": [
-                        {
-                            "key": "FFmpegExtractAudio",
-                            "preferredcodec": "mp3",
-                            "preferredquality": "128",
-                        }
-                    ],
+                    "concurrent_fragment_downloads": 4,
                 }
             )
 
             with yt_dlp.YoutubeDL(dl_opts) as ydl:
-                dl_info = ydl.extract_info(url, download=True) or meta
+                # 1) Probe metadata once (avoids running Deno JS challenge twice).
+                meta = ydl.extract_info(url, download=False)
+                if not isinstance(meta, dict):
+                    raise VideoUnavailableError("Could not read video metadata.")
 
-            mp3_path = temp_dir / f"{video_id}.mp3"
-            if not mp3_path.is_file():
-                mp3_candidates = list(temp_dir.glob("*.mp3"))
-                if not mp3_candidates:
-                    raise DownloadFailedError("MP3 file was not produced after extraction.")
-                mp3_path = mp3_candidates[0]
+                if meta.get("is_live"):
+                    raise VideoUnavailableError("Live streams cannot be downloaded.")
 
-            if mp3_path.stat().st_size > _MAX_TELEGRAM_AUDIO_BYTES:
-                raise DownloadFailedError("Extracted audio exceeds Telegram 50 MB limit.")
+                raw_duration = meta.get("duration")
+                duration_seconds = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
+                if duration_seconds is not None and duration_seconds > self._max_duration_seconds:
+                    raise VideoTooLongError(
+                        duration_seconds=duration_seconds,
+                        max_seconds=self._max_duration_seconds,
+                    )
+
+                # 2) Reuse extracted metadata to download immediately without a second extract_info call.
+                dl_info = ydl.process_ie_result(meta, download=True) or meta
+
+            audio_path = self._resolve_or_convert_audio(temp_dir, video_id)
+
+            if audio_path.stat().st_size > _MAX_TELEGRAM_AUDIO_BYTES:
+                raise DownloadFailedError("Audio file exceeds Telegram 50 MB limit.")
 
             title = str(dl_info.get("track") or dl_info.get("title") or video_id).strip()
             performer = str(
@@ -306,7 +299,7 @@ class YouTubeAudioService:
             )
 
             return DownloadedAudio(
-                file_path=mp3_path,
+                file_path=audio_path,
                 temp_dir=temp_dir,
                 title=title,
                 performer=performer,
@@ -325,3 +318,50 @@ class YouTubeAudioService:
         except Exception:
             self.cleanup(temp_dir)
             raise
+
+    @staticmethod
+    def _resolve_or_convert_audio(temp_dir: Path, video_id: str) -> Path:
+        """Return native m4a/mp3 directly (zero CPU overhead), or transcode fallback formats to 128k mp3."""
+        for ext in ("m4a", "mp3"):
+            direct = temp_dir / f"{video_id}.{ext}"
+            if direct.is_file():
+                return direct
+
+        candidates = [
+            p
+            for p in temp_dir.iterdir()
+            if p.is_file() and p.name != "cookies.txt" and not p.name.endswith(".part")
+        ]
+        if not candidates:
+            raise DownloadFailedError("Audio file was not produced after download.")
+
+        source = candidates[0]
+        if source.suffix.lower() in {".m4a", ".mp3"}:
+            return source
+
+        target_mp3 = temp_dir / f"{video_id}.mp3"
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(source),
+                    "-vn",
+                    "-codec:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "128k",
+                    str(target_mp3),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise DownloadFailedError("ffmpeg failed to convert audio to mp3.") from exc
+
+        if not target_mp3.is_file():
+            raise DownloadFailedError("MP3 file was not produced after conversion.")
+        return target_mp3
