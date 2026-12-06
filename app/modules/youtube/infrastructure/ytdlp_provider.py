@@ -193,6 +193,8 @@ class YtDlpAudioProvider:
         return (
             f"bestaudio[protocol=https][ext=m4a][filesize<{self._max_file_bytes}]{fits}/"
             f"bestaudio[protocol=https][ext=m4a][filesize_approx<{self._max_file_bytes}]{fits}/"
+            f"bestaudio[protocol=https][ext=m4a]{fits}/"
+            f"worstaudio[protocol^=m3u8][ext=mp4]{fits}/"
             f"bestaudio[protocol=https]{fits}/"
             f"worstaudio{fits}/worstaudio"
         )
@@ -280,6 +282,15 @@ class YtDlpAudioProvider:
 
                 phase = "download"
                 check_progress({})
+                logger.info(
+                    "YouTube audio format selected",
+                    extra={
+                        "video_id": video_id,
+                        "format_id": meta.get("format_id"),
+                        "protocol": meta.get("protocol"),
+                        "ext": meta.get("ext"),
+                    },
+                )
                 dl_info = ydl.process_ie_result(meta, download=True) or meta
                 t_dl_end = time.perf_counter()
 
@@ -334,8 +345,17 @@ class YtDlpAudioProvider:
                 duration_seconds=duration_seconds,
                 metrics=metrics,
             )
-        except (FileTooLargeError, VideoUnavailableError, BotBlockedError, DownloadFailedError):
+        except (FileTooLargeError, VideoUnavailableError, BotBlockedError, DownloadFailedError) as exc:
             self.cleanup(temp_dir)
+            logger.warning(
+                "YouTube audio processing stopped",
+                extra={
+                    "video_id": video_id,
+                    "phase": phase,
+                    "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                    "error": str(exc),
+                },
+            )
             raise
         except DownloadError as exc:
             self.cleanup(temp_dir)

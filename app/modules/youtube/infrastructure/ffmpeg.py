@@ -37,34 +37,39 @@ class FfmpegAudioConverter:
         if source.suffix.lower() in _NATIVE_EXTENSIONS:
             return source
 
+        # YouTube HLS delivers AAC in an MP4/TS container. Copy the audio
+        # stream into M4A so a long recording does not need re-encoding.
+        if source.suffix.lower() in {".mp4", ".ts", ".aac"}:
+            target_m4a = temp_dir / f"{video_id}.m4a"
+            try:
+                self._run_ffmpeg(source, target_m4a, ["-c:a", "copy"])
+            except subprocess.CalledProcessError:
+                target_m4a.unlink(missing_ok=True)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise DownloadFailedError("ffmpeg could not remux the fallback audio.") from exc
+            else:
+                if target_m4a.is_file():
+                    return target_m4a
+
         target_mp3 = temp_dir / f"{video_id}.mp3"
         bitrate = self._bitrate_kbps
         if duration and duration > 0:
             budget_kbps = max_bytes * 8 * 95 // (100 * duration * 1000)
             bitrate = max(8, min(bitrate, budget_kbps))
         try:
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    str(source),
-                    "-map",
-                    "0:a:0",
-                    "-codec:a",
-                    "libmp3lame",
-                    "-b:a",
-                    f"{bitrate}k",
-                    str(target_mp3),
-                ],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=self._timeout_seconds,
-            )
+            self._run_ffmpeg(source, target_mp3, ["-c:a", "libmp3lame", "-b:a", f"{bitrate}k"])
         except (OSError, subprocess.SubprocessError) as exc:
             raise DownloadFailedError("ffmpeg failed to convert fallback audio to mp3.") from exc
 
         if not target_mp3.is_file():
             raise DownloadFailedError("MP3 file was not produced after conversion.")
         return target_mp3
+
+    def _run_ffmpeg(self, source: Path, target: Path, audio_options: list[str]) -> None:
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(source), "-map", "0:a:0", *audio_options, str(target)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=self._timeout_seconds,
+        )

@@ -32,6 +32,7 @@ from app.modules.youtube.domain.errors import (
 )
 from app.modules.youtube.infrastructure.cache import InMemoryFileIdCache
 from app.modules.youtube.infrastructure.cookies import CookieResolver, inspect_cookies_file
+from app.modules.youtube.infrastructure.ffmpeg import FfmpegAudioConverter
 from app.modules.youtube.infrastructure.ytdlp_provider import YtDlpAudioProvider
 from app.modules.youtube.presentation.filters import (
     extract_youtube_query,
@@ -106,6 +107,23 @@ class TestDomainAndPresentationHelpers(unittest.TestCase):
 
 
 class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
+    def test_mp4_audio_is_remuxed_without_encoding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source = directory / "abcdefghijk.mp4"
+            target = directory / "abcdefghijk.m4a"
+            source.write_bytes(b"mp4")
+            converter = FfmpegAudioConverter()
+
+            def write_output(_source: Path, output: Path, _options: list[str]) -> None:
+                output.write_bytes(b"m4a")
+
+            with patch.object(converter, "_run_ffmpeg", side_effect=write_output) as run:
+                result = converter.ensure_telegram_audio(directory, "abcdefghijk", 3499, 49_000_000)
+
+            self.assertEqual(result, target)
+            run.assert_called_once_with(source, target, ["-c:a", "copy"])
+
     def test_in_memory_cache_lru_eviction(self) -> None:
         cache = InMemoryFileIdCache(max_entries=2)
         cache.set("aaaaaaaaaaa", "f1")
