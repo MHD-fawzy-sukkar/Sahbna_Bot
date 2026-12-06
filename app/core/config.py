@@ -39,6 +39,10 @@ class Settings(BaseSettings):
         default="INFO",
         description="Minimum log severity level.",
     )
+    yt_cookies_path: str | None = Field(
+        default=None,
+        description="Optional path to a Netscape cookies.txt file for yt-dlp (e.g. /etc/secrets/cookies.txt).",
+    )
 
     @field_validator("bot_token")
     @classmethod

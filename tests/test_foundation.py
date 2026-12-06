@@ -28,6 +28,7 @@ from app.core.logger import JsonFormatter, setup_logging
 from app.main import create_dispatcher
 from app.middlewares.error_handler import ErrorHandlerMiddleware
 from app.modules.system.router import format_uptime, handle_ping, handle_start, router as system_router
+from app.modules.youtube.router import router as youtube_router
 
 
 def _get_free_port() -> int:
@@ -167,22 +168,29 @@ class TestErrorHandlerMiddleware(unittest.IsolatedAsyncioTestCase):
 
 class TestSystemModuleAndLoader(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        # Detach module-level router between isolated Dispatcher tests.
+        # Detach module-level routers between isolated Dispatcher tests.
         system_router._parent_router = None
+        youtube_router._parent_router = None
 
     def tearDown(self) -> None:
         system_router._parent_router = None
+        youtube_router._parent_router = None
 
     def test_module_auto_discovery_registers_system(self) -> None:
         dp = Dispatcher()
         loaded = discover_and_register_modules(dp)
         self.assertIn("system", loaded)
+        self.assertIn("youtube", loaded)
 
     def test_create_dispatcher_wires_middleware_and_modules(self) -> None:
         settings = Settings(_env_file=None, bot_token="123456:ABC-DEF")  # type: ignore[call-arg]
         dp = create_dispatcher(settings=settings, started_at=time.monotonic())
-        self.assertGreaterEqual(len(dp.sub_routers), 1)
-        self.assertEqual(dp.sub_routers[0].name, "system")
+        router_names = {r.name for r in dp.sub_routers}
+        self.assertIn("system", router_names)
+        self.assertIn("youtube", router_names)
+        used_updates = set(dp.resolve_used_update_types())
+        self.assertIn("message", used_updates)
+        self.assertIn("callback_query", used_updates)
 
     async def test_dispatcher_error_boundary_end_to_end(self) -> None:
         settings = Settings(_env_file=None, bot_token="123456:ABC-DEF")  # type: ignore[call-arg]

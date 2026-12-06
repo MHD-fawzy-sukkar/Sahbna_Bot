@@ -1,0 +1,206 @@
+"""YouTube Audio module router: Arabic search trigger, inline selection, and MP3 delivery."""
+
+from __future__ import annotations
+
+import contextlib
+import html
+import logging
+
+from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+from app.core.config import Settings
+from app.modules.youtube.schemas import (
+    DownloadedAudio,
+    VideoTooLongError,
+    VideoUnavailableError,
+    YouTubeError,
+    YouTubeTrack,
+    format_duration,
+    is_valid_video_id,
+    truncate_title,
+)
+from app.modules.youtube.service import YouTubeAudioService
+
+logger = logging.getLogger(__name__)
+router = Router(name="youtube")
+
+_TRIGGER_PREFIX = "يوت "
+_CALLBACK_DOWNLOAD_PREFIX = "yt_dl:"
+_CALLBACK_CANCEL_PREFIX = "yt_cancel:"
+
+_service_cache: dict[str | None, YouTubeAudioService] = {}
+
+
+def _get_service(settings: Settings | None) -> YouTubeAudioService:
+    """Return a shared YouTubeAudioService instance (preserves download concurrency semaphore)."""
+    cookies_path = settings.yt_cookies_path if settings is not None else None
+    service = _service_cache.get(cookies_path)
+    if service is None:
+        service = YouTubeAudioService(cookies_path=cookies_path)
+        _service_cache[cookies_path] = service
+    return service
+
+
+def extract_youtube_query(text: str | None) -> str | None:
+    """Extract the search query if text starts with 'يوت ' (trimmed, case-insensitive)."""
+    if not text:
+        return None
+    trimmed = text.strip()
+    if not trimmed.casefold().startswith(_TRIGGER_PREFIX):
+        return None
+    query = trimmed[len(_TRIGGER_PREFIX) :].strip()
+    return query or None
+
+
+def build_results_keyboard(
+    tracks: list[YouTubeTrack],
+    requester_id: int,
+) -> InlineKeyboardMarkup:
+    """Build an inline keyboard with up to 3 track buttons plus a Cancel button."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for track in tracks[:3]:
+        label = f"{truncate_title(track.title)} ({format_duration(track.duration_seconds)})"
+        callback_data = f"{_CALLBACK_DOWNLOAD_PREFIX}{track.video_id}:{requester_id}"
+        rows.append([InlineKeyboardButton(text=label, callback_data=callback_data)])
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="إلغاء ❌",
+                callback_data=f"{_CALLBACK_CANCEL_PREFIX}{requester_id}",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(F.text.func(lambda text: extract_youtube_query(text) is not None))
+async def handle_youtube_search(
+    message: Message,
+    settings: Settings | None = None,
+) -> None:
+    """Search YouTube for the top 3 matches and present an inline selection menu."""
+    query = extract_youtube_query(message.text)
+    if not query:
+        return
+
+    requester_id = message.from_user.id if message.from_user else 0
+    status_msg = await message.reply("جاري البحث... 🔍")
+    service = _get_service(settings)
+
+    try:
+        tracks = await service.search(query, limit=3)
+    except YouTubeError:
+        with contextlib.suppress(TelegramBadRequest):
+            await status_msg.edit_text("تعذّر البحث في يوتيوب حالياً، حاول مرة أخرى لاحقاً ❌.")
+        return
+
+    if not tracks:
+        with contextlib.suppress(TelegramBadRequest):
+            await status_msg.edit_text("لم أجد نتائج مطابقة لبحثك ❌.")
+        return
+
+    keyboard = build_results_keyboard(tracks, requester_id=requester_id)
+    safe_query = html.escape(query)
+    with contextlib.suppress(TelegramBadRequest):
+        await status_msg.edit_text(
+            f"نتائج البحث عن: <b>{safe_query}</b>\nاختر المقطع المطلوب 🎵:",
+            reply_markup=keyboard,
+        )
+
+
+@router.callback_query(F.data.startswith(_CALLBACK_CANCEL_PREFIX))
+async def handle_youtube_cancel(callback: CallbackQuery) -> None:
+    """Cancel a pending YouTube search menu (restricted to the original requester)."""
+    raw_requester = (callback.data or "")[len(_CALLBACK_CANCEL_PREFIX) :]
+    try:
+        requester_id = int(raw_requester)
+    except ValueError:
+        await callback.answer("طلب غير صالح.", show_alert=True)
+        return
+
+    if requester_id != 0 and callback.from_user.id != requester_id:
+        await callback.answer("هذا الزر مخصص لصاحب الطلب فقط.", show_alert=True)
+        return
+
+    await callback.answer("تم الإلغاء")
+    if isinstance(callback.message, Message):
+        try:
+            await callback.message.delete()
+        except TelegramBadRequest:
+            with contextlib.suppress(TelegramBadRequest):
+                await callback.message.edit_text("تم الإلغاء ❌", reply_markup=None)
+
+
+@router.callback_query(F.data.startswith(_CALLBACK_DOWNLOAD_PREFIX))
+async def handle_youtube_download(
+    callback: CallbackQuery,
+    settings: Settings | None = None,
+) -> None:
+    """Download the selected YouTube audio as 128kbps MP3, send it, and delete temp files."""
+    payload = (callback.data or "")[len(_CALLBACK_DOWNLOAD_PREFIX) :]
+    parts = payload.split(":")
+    if len(parts) != 2:
+        await callback.answer("بيانات الطلب غير صالحة.", show_alert=True)
+        return
+
+    video_id, raw_requester = parts
+    try:
+        requester_id = int(raw_requester)
+    except ValueError:
+        await callback.answer("بيانات الطلب غير صالحة.", show_alert=True)
+        return
+
+    if not is_valid_video_id(video_id):
+        await callback.answer("معرّف الفيديو غير صالح.", show_alert=True)
+        return
+
+    if requester_id != 0 and callback.from_user.id != requester_id:
+        await callback.answer("هذا الطلب يخص مستخدماً آخر.", show_alert=True)
+        return
+
+    if not isinstance(callback.message, Message):
+        await callback.answer("الرسالة لم تعد متاحة.", show_alert=True)
+        return
+
+    await callback.answer()
+    status_msg = callback.message
+
+    with contextlib.suppress(TelegramBadRequest):
+        await status_msg.edit_text("جاري التحميل... ⏳", reply_markup=None)
+
+    service = _get_service(settings)
+    audio: DownloadedAudio | None = None
+
+    try:
+        audio = await service.download_audio(video_id)
+        await status_msg.answer_audio(
+            audio=FSInputFile(audio.file_path),
+            title=audio.title,
+            performer=audio.performer,
+            duration=audio.duration_seconds,
+        )
+        with contextlib.suppress(TelegramBadRequest):
+            await status_msg.delete()
+    except VideoTooLongError:
+        with contextlib.suppress(TelegramBadRequest):
+            await status_msg.edit_text("عذراً، المقطع أطول من 15 دقيقة ولا يمكن تحميله ⏱️.")
+    except VideoUnavailableError:
+        with contextlib.suppress(TelegramBadRequest):
+            await status_msg.edit_text(
+                "عذراً، هذا المقطع غير متاح للتحميل (قد يكون بثاً مباشراً أو خاصاً) ❌."
+            )
+    except YouTubeError:
+        with contextlib.suppress(TelegramBadRequest):
+            await status_msg.edit_text("تعذّر تحميل الصوت من يوتيوب حالياً، حاول لاحقاً ❌.")
+    finally:
+        if audio is not None:
+            service.cleanup(audio.temp_dir)

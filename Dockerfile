@@ -8,6 +8,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ENV=production \
     PORT=7860
 
+# Install runtime system dependencies (ffmpeg for audio extraction)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
 # Create a dedicated non-root user (UID 1000 is recommended by Hugging Face Spaces)
 RUN groupadd --gid 1000 appuser \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash appuser

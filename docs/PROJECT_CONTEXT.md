@@ -25,6 +25,7 @@
 | `app/core/loader.py` | `discover_and_register_modules(dp)` — scans `app/modules/*/router.py` alphabetically and calls `dp.include_router(router)`. |
 | `app/middlewares/error_handler.py` | `ErrorHandlerMiddleware` registered on `dp.update.outer_middleware`. Catches unhandled exceptions, logs structured context, sends generic user fallback notice, re-raises `asyncio.CancelledError`. |
 | `app/modules/system/router.py` | First isolated vertical slice: `/start` and `/ping` (reports status, uptime, env). |
+| `app/modules/youtube/` | Isolated vertical slice (`router.py`, `service.py`, `schemas.py`): Arabic `"يوت <query>"` search (top 3 inline keyboard) + async `yt-dlp`/`ffmpeg` 128kbps MP3 download (15-min cap, `/tmp` cleanup, optional `YT_COOKIES_PATH`). |
 | `Dockerfile` | `python:3.11-slim`, non-root `appuser` (UID `1000`), port `7860`, stdlib `HEALTHCHECK`, exec-form `CMD ["python", "-m", "app.main"]`. |
 | `.github/workflows/deploy-hf.yml` | Auto-syncs `main` to Hugging Face Spaces when `HF_TOKEN` & `HF_SPACE_REPO` secrets are configured. |
 | `tests/test_foundation.py` | Automated `unittest` suite covering config, logging, live health server, error boundary (unit + end-to-end `dp.feed_update`), module auto-discovery, and `/start` + `/ping`. |
@@ -43,8 +44,8 @@
 | Module | Path | Status | Commands / Features |
 | --- | --- | --- | --- |
 | `system` | `app/modules/system/` | Implemented | `/start`, `/ping` |
+| `youtube` | `app/modules/youtube/` | Implemented | `"يوت <query>"` (top-3 inline search + 128kbps MP3 download, 15m cap) |
 | `ai` | `app/modules/ai/` | Planned | — |
-| `music` | `app/modules/music/` | Planned | — |
 | `scheduler` | `app/modules/scheduler/` | Planned | — |
 
 ## 5. Quick Commands
