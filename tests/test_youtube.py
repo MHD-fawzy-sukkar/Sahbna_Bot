@@ -449,6 +449,31 @@ class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
         last_text = status_msg.edit_text.await_args.args[0]
         self.assertIn("cookies.txt", last_text)
 
+    async def test_voice_fallback_is_sent_with_its_cached_media_type(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            self.mock_provider.download_audio.return_value = AudioAsset(
+                temp_dir / "audio.ogg", temp_dir, "أنت عمري", "أم كلثوم", 3499
+            )
+            status_msg = MagicMock(spec=Message)
+            sent_msg = MagicMock(spec=Message, audio=None, voice=MagicMock(file_id="VOICE_ID"))
+            status_msg.answer_voice = AsyncMock(return_value=sent_msg)
+            status_msg.edit_text = AsyncMock()
+            status_msg.delete = AsyncMock()
+            cb = MagicMock(spec=CallbackQuery, data="yt_dl:dQw4w9WgXcQ:42")
+            cb.from_user = MagicMock(spec=User, id=42)
+            cb.message = status_msg
+            cb.answer = AsyncMock()
+
+            await self.handlers.handle_download(cb)
+            self.assertEqual(status_msg.answer_voice.await_args.kwargs["duration"], 3499)
+
+            self.mock_provider.download_audio.reset_mock()
+            status_msg.answer_voice.reset_mock()
+            await self.handlers.handle_download(cb)
+            self.mock_provider.download_audio.assert_not_awaited()
+            status_msg.answer_voice.assert_awaited_once_with(voice="VOICE_ID")
+
 
 if __name__ == "__main__":
     unittest.main()

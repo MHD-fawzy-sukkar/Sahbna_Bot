@@ -299,7 +299,8 @@ class YtDlpAudioProvider:
             raw_duration = dl_info.get("duration") or meta.get("duration")
             duration_seconds = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
             audio_path = self._converter.ensure_telegram_audio(
-                temp_dir, video_id, duration_seconds, self._max_file_bytes
+                temp_dir, video_id, duration_seconds, self._max_file_bytes,
+                codec=dl_info.get("acodec") or meta.get("acodec"),
             )
             size_bytes = audio_path.stat().st_size
             if size_bytes > self._max_file_bytes:

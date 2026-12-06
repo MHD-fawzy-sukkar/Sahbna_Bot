@@ -37,6 +37,7 @@ from app.modules.youtube.presentation.keyboards import (
 )
 
 logger = logging.getLogger(__name__)
+_VOICE_FILE_ID_PREFIX = "voice:"
 
 
 class YouTubeHandlers:
@@ -139,7 +140,12 @@ class YouTubeHandlers:
         cached_file_id = self._fetch.get_cached_file_id(video_id)
         if cached_file_id is not None:
             try:
-                await status_msg.answer_audio(audio=cached_file_id)
+                if cached_file_id.startswith(_VOICE_FILE_ID_PREFIX):
+                    await status_msg.answer_voice(
+                        voice=cached_file_id.removeprefix(_VOICE_FILE_ID_PREFIX)
+                    )
+                else:
+                    await status_msg.answer_audio(audio=cached_file_id)
                 self._log_delivery(video_id, started, cached=True)
                 with contextlib.suppress(TelegramBadRequest):
                     await status_msg.delete()
@@ -168,12 +174,20 @@ class YouTubeHandlers:
 
             t_upload_start = time.perf_counter()
             try:
-                sent = await status_msg.answer_audio(
-                    audio=FSInputFile(asset.file_path),
-                    title=asset.title,
-                    performer=asset.performer,
-                    duration=asset.duration_seconds,
-                )
+                if asset.file_path.suffix.lower() == ".ogg":
+                    sent = await status_msg.answer_voice(
+                        voice=FSInputFile(asset.file_path),
+                        duration=asset.duration_seconds,
+                        caption=asset.title[:1024],
+                        parse_mode=None,
+                    )
+                else:
+                    sent = await status_msg.answer_audio(
+                        audio=FSInputFile(asset.file_path),
+                        title=asset.title,
+                        performer=asset.performer,
+                        duration=asset.duration_seconds,
+                    )
             except TelegramAPIError as exc:
                 await self._show_delivery_error(status_msg, video_id, exc)
                 return
@@ -182,8 +196,11 @@ class YouTubeHandlers:
                 upload_ms=int((time.perf_counter() - t_upload_start) * 1000),
             )
 
-            if isinstance(sent, Message) and sent.audio is not None:
-                self._fetch.remember_file_id(video_id, sent.audio.file_id)
+            if isinstance(sent, Message):
+                if sent.audio is not None:
+                    self._fetch.remember_file_id(video_id, sent.audio.file_id)
+                elif sent.voice is not None:
+                    self._fetch.remember_file_id(video_id, f"{_VOICE_FILE_ID_PREFIX}{sent.voice.file_id}")
 
             with contextlib.suppress(TelegramBadRequest):
                 await status_msg.delete()
