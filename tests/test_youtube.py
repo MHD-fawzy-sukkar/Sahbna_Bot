@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Any
@@ -113,6 +115,51 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cache.get("aaaaaaaaaaa"), "f1")
         cache.invalidate("aaaaaaaaaaa")
         self.assertIsNone(cache.get("aaaaaaaaaaa"))
+
+    def test_file_id_cache_survives_restart_and_keeps_recent_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audio.sqlite3"
+            cache = InMemoryFileIdCache(max_entries=2, path=path)
+            cache.set("aaaaaaaaaaa", "f1")
+            cache.set("bbbbbbbbbbb", "f2")
+            cache.get("aaaaaaaaaaa")
+            cache.set("ccccccccccc", "f3")
+
+            reopened = InMemoryFileIdCache(max_entries=2, path=path)
+            self.assertEqual(reopened.get("aaaaaaaaaaa"), "f1")
+            self.assertIsNone(reopened.get("bbbbbbbbbbb"))
+            reopened.invalidate("ccccccccccc")
+            self.assertIsNone(InMemoryFileIdCache(path=path).get("ccccccccccc"))
+
+    async def test_cancelled_download_holds_slot_and_cleans_late_result(self) -> None:
+        provider = YtDlpAudioProvider()
+        started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "late"
+            directory.mkdir()
+
+            def download(*_args: object) -> AudioAsset:
+                loop.call_soon_threadsafe(started.set)
+                release.wait(timeout=5)
+                return AudioAsset(directory / "audio.m4a", directory, "Track", "Artist", 60)
+
+            with patch.object(provider, "_download_audio_sync", side_effect=download):
+                task = asyncio.create_task(provider.download_audio("aaaaaaaaaaa"))
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=3)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    with self.assertRaises(TimeoutError):
+                        await asyncio.wait_for(provider.download_audio("bbbbbbbbbbb"), timeout=0.1)
+                finally:
+                    release.set()
+
+                async with asyncio.timeout(3):
+                    while directory.exists():
+                        await asyncio.sleep(0.01)
 
     def test_cookie_diagnostics_detects_netscape_and_auth_cookies(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

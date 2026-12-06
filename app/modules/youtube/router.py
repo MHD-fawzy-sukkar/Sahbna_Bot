@@ -6,6 +6,9 @@ and exposes `router` for automatic discovery by `app.core.loader`.
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 from aiogram import Router
 
 from app.modules.youtube.application.use_cases import (
@@ -24,7 +27,8 @@ def create_youtube_router() -> Router:
     cookie_resolver = CookieResolver()
     converter = FfmpegAudioConverter()
     provider = YtDlpAudioProvider(cookie_resolver=cookie_resolver, converter=converter)
-    cache = InMemoryFileIdCache(max_entries=500)
+    cache_path = os.getenv("YT_FILE_ID_CACHE_PATH")
+    cache = InMemoryFileIdCache(max_entries=500, path=Path(cache_path) if cache_path else None)
 
     search_use_case = SearchTracksUseCase(provider=provider)
     fetch_use_case = FetchAudioUseCase(provider=provider, cache=cache)

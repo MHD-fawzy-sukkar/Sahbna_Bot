@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -33,21 +34,6 @@ from app.modules.youtube.infrastructure.ffmpeg import FfmpegAudioConverter
 
 logger = logging.getLogger(__name__)
 
-# Single-file HTTPS audio format selector:
-# - Songs up to ~50 min -> native 128kbps m4a (itag 140), zero ffmpeg transcode.
-# - Long tracks (1h-2h+) -> automatic 48kbps m4a (itag 139), still <49MB and zero transcode.
-# - Strictly prefers protocol=https to avoid slow multi-segment HLS (m3u8) downloads.
-_AUDIO_FORMAT_SELECTOR = (
-    "bestaudio[protocol=https][ext=m4a][filesize<49M]/"
-    "bestaudio[protocol=https][ext=m4a][filesize_approx<49M]/"
-    "bestaudio[protocol=https][filesize<49M]/"
-    "bestaudio[protocol=https][filesize_approx<49M]/"
-    "bestaudio[ext=m4a][filesize<49M]/"
-    "worstaudio[protocol=https]/"
-    "worstaudio/best"
-)
-
-_HTTP_CHUNK_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB chunks reduce YouTube HTTPS throttling
 _MAX_CONCURRENT_DOWNLOADS = 1  # Serialized for 512 MB RAM container safety (prevents OOM kills)
 
 
@@ -100,9 +86,11 @@ class YtDlpAudioProvider:
             "no_warnings": True,
             "noprogress": True,
             "noplaylist": True,
-            "cachedir": False,
-            "socket_timeout": 15,
-            "retries": 2,
+            "socket_timeout": 8,
+            "retries": 1,
+            "extractor_retries": 1,
+            "fragment_retries": 1,
+            "js_runtimes": {"deno": {}, "node": {}},
             "source_address": "0.0.0.0",  # Force IPv4 to avoid flagged cloud IPv6 ranges
             "extractor_args": {
                 "youtube": {
@@ -163,23 +151,66 @@ class YtDlpAudioProvider:
         if not is_valid_video_id(video_id):
             raise VideoUnavailableError("Invalid YouTube video ID.")
 
-        async with self._semaphore:
-            return await asyncio.to_thread(self._download_audio_sync, video_id)
+        queued_at = time.perf_counter()
+        await self._semaphore.acquire()
+        queue_ms = int((time.perf_counter() - queued_at) * 1000)
+        cancelled = threading.Event()
+        worker = asyncio.create_task(
+            asyncio.to_thread(self._download_audio_sync, video_id, cancelled, queue_ms)
+        )
 
-    def _download_audio_sync(self, video_id: str) -> AudioAsset:
+        def finish(task: asyncio.Task[AudioAsset]) -> None:
+            self._semaphore.release()
+            if not task.cancelled() and task.exception() is None and cancelled.is_set():
+                self.cleanup(task.result().temp_dir)
+
+        worker.add_done_callback(finish)
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            if worker.done() and not worker.cancelled() and worker.exception() is None:
+                self.cleanup(worker.result().temp_dir)
+            raise
+
+    def _format_selector(self) -> str:
+        # Compare both size fields. An unknown size is allowed only as a last resort.
+        fits = f"[filesize<?{self._max_file_bytes}][filesize_approx<?{self._max_file_bytes}]"
+        return (
+            f"bestaudio[protocol=https][ext=m4a][filesize<{self._max_file_bytes}]{fits}/"
+            f"bestaudio[protocol=https][ext=m4a][filesize_approx<{self._max_file_bytes}]{fits}/"
+            f"bestaudio[protocol=https]{fits}/"
+            f"worstaudio{fits}/worstaudio"
+        )
+
+    def _download_audio_sync(
+        self, video_id: str, cancelled: threading.Event, queue_ms: int
+    ) -> AudioAsset:
         url = f"https://www.youtube.com/watch?v={video_id}"
         temp_dir = self._create_temp_dir()
+        phase = "extract"
+        started = time.perf_counter()
         try:
             staged_cookies = self._cookie_resolver.stage_writable_copy(
                 temp_dir, log_diagnostics=True
             )
+            def check_progress(status: dict[str, Any]) -> None:
+                if cancelled.is_set():
+                    raise DownloadFailedError("Download cancelled.")
+                downloaded = status.get("downloaded_bytes") or 0
+                if downloaded > self._max_file_bytes:
+                    raise FileTooLargeError("Audio exceeds Telegram's upload size limit.")
+
             dl_opts = self._build_base_opts(staged_cookies)
+            # Keep HLS audio available when YouTube provides no usable direct stream.
+            dl_opts["extractor_args"]["youtube"]["skip"] = ["translated_subs"]
             dl_opts.update(
                 {
-                    "format": _AUDIO_FORMAT_SELECTOR,
+                    "format": self._format_selector(),
                     "outtmpl": str(temp_dir / f"{video_id}.%(ext)s"),
-                    "http_chunk_size": _HTTP_CHUNK_SIZE_BYTES,
-                    "concurrent_fragment_downloads": 1,
+                    "progress_hooks": [check_progress],
+                    "concurrent_fragment_downloads": 4,
+                    "skip_unavailable_fragments": False,
                 }
             )
 
@@ -197,10 +228,18 @@ class YtDlpAudioProvider:
                 if isinstance(estimated_size, (int, float)) and estimated_size > self._max_file_bytes:
                     raise FileTooLargeError("Selected audio stream exceeds Telegram 50 MB limit.")
 
+                phase = "download"
+                check_progress({})
                 dl_info = ydl.process_ie_result(meta, download=True) or meta
                 t_dl_end = time.perf_counter()
 
-            audio_path = self._converter.ensure_telegram_audio(temp_dir, video_id)
+            phase = "convert"
+            check_progress({})
+            raw_duration = dl_info.get("duration") or meta.get("duration")
+            duration_seconds = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
+            audio_path = self._converter.ensure_telegram_audio(
+                temp_dir, video_id, duration_seconds, self._max_file_bytes
+            )
             size_bytes = audio_path.stat().st_size
             if size_bytes > self._max_file_bytes:
                 raise FileTooLargeError("Audio file exceeds Telegram 50 MB limit.")
@@ -217,8 +256,10 @@ class YtDlpAudioProvider:
                 "YouTube audio downloaded",
                 extra={
                     "video_id": video_id,
+                    "queue_ms": queue_ms,
                     "probe_ms": metrics.probe_ms,
                     "download_ms": metrics.download_ms,
+                    "convert_ms": int((time.perf_counter() - t_dl_end) * 1000),
                     "format_id": metrics.format_id,
                     "ext": metrics.extension,
                     "protocol": metrics.protocol,
@@ -226,8 +267,6 @@ class YtDlpAudioProvider:
                 },
             )
 
-            raw_duration = dl_info.get("duration") or meta.get("duration")
-            duration_seconds = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
             title = str(dl_info.get("track") or dl_info.get("title") or video_id).strip()
             performer = str(
                 dl_info.get("artist")
@@ -251,7 +290,17 @@ class YtDlpAudioProvider:
         except DownloadError as exc:
             self.cleanup(temp_dir)
             err_msg = str(exc)
-            logger.warning("yt-dlp download failed", extra={"video_id": video_id, "error": err_msg})
+            logger.warning(
+                "yt-dlp download failed",
+                extra={
+                    "video_id": video_id,
+                    "phase": phase,
+                    "queue_ms": queue_ms,
+                    "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                    "bot_blocked": _is_bot_detection_error(err_msg),
+                    "error": err_msg.split("https://", 1)[0].strip(),
+                },
+            )
             if _is_bot_detection_error(err_msg):
                 raise BotBlockedError("YouTube blocked this server IP; valid cookies.txt required.") from exc
             raise DownloadFailedError("Failed to download audio from YouTube.") from exc

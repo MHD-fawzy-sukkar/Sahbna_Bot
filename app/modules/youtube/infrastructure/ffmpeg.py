@@ -11,13 +11,15 @@ _NATIVE_EXTENSIONS = frozenset({".m4a", ".mp3"})
 
 
 class FfmpegAudioConverter:
-    """Resolves native m4a/mp3 files directly (zero CPU), converting fallback formats to 128k mp3."""
+    """Return native m4a/mp3 or encode a fallback at a bitrate that fits Telegram."""
 
     def __init__(self, bitrate: str = "128k", timeout_seconds: int = 60) -> None:
-        self._bitrate = bitrate
+        self._bitrate_kbps = int(bitrate.removesuffix("k"))
         self._timeout_seconds = timeout_seconds
 
-    def ensure_telegram_audio(self, temp_dir: Path, video_id: str) -> Path:
+    def ensure_telegram_audio(
+        self, temp_dir: Path, video_id: str, duration: int | None, max_bytes: int
+    ) -> Path:
         for ext in ("m4a", "mp3"):
             direct = temp_dir / f"{video_id}.{ext}"
             if direct.is_file():
@@ -36,6 +38,10 @@ class FfmpegAudioConverter:
             return source
 
         target_mp3 = temp_dir / f"{video_id}.mp3"
+        bitrate = self._bitrate_kbps
+        if duration and duration > 0:
+            budget_kbps = max_bytes * 8 * 95 // (100 * duration * 1000)
+            bitrate = max(8, min(bitrate, budget_kbps))
         try:
             subprocess.run(
                 [
@@ -43,11 +49,12 @@ class FfmpegAudioConverter:
                     "-y",
                     "-i",
                     str(source),
-                    "-vn",
+                    "-map",
+                    "0:a:0",
                     "-codec:a",
                     "libmp3lame",
                     "-b:a",
-                    self._bitrate,
+                    f"{bitrate}k",
                     str(target_mp3),
                 ],
                 check=True,

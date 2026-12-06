@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from datetime import datetime, timezone
 
@@ -25,6 +26,7 @@ class HealthServer:
         self._host = host
         self._port = port
         self._env = env
+        self._revision = os.getenv("RENDER_GIT_COMMIT")
         self._started_at = started_at if started_at is not None else time.monotonic()
         self._runner: web.AppRunner | None = None
 
@@ -43,6 +45,8 @@ class HealthServer:
             "uptime_seconds": uptime_seconds,
             "timestamp": datetime.now(tz=timezone.utc).isoformat(),
         }
+        if self._revision:
+            payload["revision"] = self._revision
         return web.json_response(payload, status=200)
 
     async def start(self) -> None:

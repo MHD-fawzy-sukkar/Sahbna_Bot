@@ -39,6 +39,19 @@ Sahbna Bot is currently deployed on **Render** (Free Docker Web Service):
   - (`PORT` is automatically injected by Render and read by `app/core/config.py`.)
 - **Health Check Path:** `/health`
 
+### YouTube audio
+
+- Compare `queue_ms`, `probe_ms`, `download_ms`, and `convert_ms` in the
+  `YouTube audio downloaded` log. The `Telegram audio delivered` log reports
+  `click_to_send_ms`, `upload_ms` for fresh uploads, and whether a Telegram file ID was reused.
+- Repeated requests reuse Telegram's file ID. To keep these IDs across restarts,
+  set `YT_FILE_ID_CACHE_PATH` to a writable file on an existing persistent disk,
+  for example `/var/data/youtube-audio.sqlite3`. Use a separate database for each bot token.
+  Without a persistent disk, the cache starts empty after a restart.
+- If yt-dlp logs `bot_blocked: true`, YouTube requested verification before the
+  audio could be uploaded. Check the existing `/etc/secrets/cookies.txt` secret
+  and whether it is still accepted by YouTube.
+
 ---
 
 ## 3. Optional Alternative — Hugging Face Spaces (Requires PRO for Docker SDK)

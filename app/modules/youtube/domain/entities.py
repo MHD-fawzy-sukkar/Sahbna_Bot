@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
-MAX_TELEGRAM_AUDIO_BYTES = 49 * 1024 * 1024  # Safe margin under Telegram Bot API's 50 MB limit
+MAX_TELEGRAM_AUDIO_BYTES = 49_000_000  # Safe margin under Telegram Bot API's 50 MB limit
 
 
 @dataclass(frozen=True, slots=True)
