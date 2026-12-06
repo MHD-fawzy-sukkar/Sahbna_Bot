@@ -29,7 +29,55 @@ logger = logging.getLogger(__name__)
 
 _MAX_TELEGRAM_AUDIO_BYTES = 50 * 1024 * 1024  # Telegram Bot API 50 MB limit
 _MAX_CONCURRENT_DOWNLOADS = 2  # Protects 512 MB RAM containers from OOM
-_DEFAULT_RENDER_COOKIES_PATH = Path("/etc/secrets/cookies.txt")
+_DEFAULT_COOKIE_CANDIDATES: tuple[Path, ...] = (
+    Path("/etc/secrets/cookies.txt"),
+    Path("cookies.txt"),
+)
+_YOUTUBE_AUTH_COOKIE_NAMES = frozenset({"SAPISID", "__Secure-3PSID", "LOGIN_INFO", "SID"})
+
+
+def _inspect_cookies_file(path: Path) -> dict[str, Any]:
+    """Return safe, non-sensitive diagnostics about a cookies file for troubleshooting."""
+    info: dict[str, Any] = {
+        "path": str(path),
+        "exists": path.exists(),
+        "readable": os.access(path, os.R_OK),
+    }
+    if not (info["exists"] and info["readable"]):
+        return info
+
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        info["read_error"] = type(exc).__name__
+        return info
+
+    stripped = raw.lstrip()
+    lines = [line for line in raw.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    tab_lines = [line for line in lines if "\t" in line]
+
+    found_auth_names: set[str] = set()
+    has_youtube_domain = False
+    for line in tab_lines:
+        parts = line.split("\t")
+        if len(parts) >= 6:
+            domain = parts[0].lower()
+            cookie_name = parts[5].strip()
+            if "youtube.com" in domain:
+                has_youtube_domain = True
+                if cookie_name in _YOUTUBE_AUTH_COOKIE_NAMES:
+                    found_auth_names.add(cookie_name)
+
+    info.update(
+        {
+            "size_bytes": len(raw.encode("utf-8")),
+            "looks_like_json": stripped.startswith("[") or stripped.startswith("{"),
+            "netscape_cookie_lines": len(tab_lines),
+            "has_youtube_domain": has_youtube_domain,
+            "has_youtube_auth_cookies": bool(found_auth_names),
+        }
+    )
+    return info
 
 
 def _is_bot_detection_error(message: str) -> bool:
@@ -56,20 +104,26 @@ class YouTubeAudioService:
         self._download_semaphore = asyncio.Semaphore(max_concurrent_downloads)
 
     def _resolve_cookies_path(self) -> Path | None:
-        """Return an existing cookies file path from config, env, or Render's default secret path."""
+        """Return an existing readable cookies file path from config, env, or Render secret paths."""
         raw_path = self._cookies_path or os.getenv("YT_COOKIES_PATH")
         if raw_path:
             candidate = Path(raw_path).expanduser()
-            if candidate.is_file():
+            if candidate.is_file() and os.access(candidate, os.R_OK):
                 return candidate
             logger.warning(
-                "YT_COOKIES_PATH configured but file not found",
-                extra={"path": str(candidate)},
+                "YT_COOKIES_PATH configured but file is missing or unreadable",
+                extra=_inspect_cookies_file(candidate),
             )
             return None
 
-        if _DEFAULT_RENDER_COOKIES_PATH.is_file():
-            return _DEFAULT_RENDER_COOKIES_PATH
+        for candidate in _DEFAULT_COOKIE_CANDIDATES:
+            if candidate.is_file():
+                if os.access(candidate, os.R_OK):
+                    return candidate
+                logger.warning(
+                    "Default cookies file exists but is unreadable by current user",
+                    extra=_inspect_cookies_file(candidate),
+                )
         return None
 
     @staticmethod
@@ -95,16 +149,21 @@ class YouTubeAudioService:
             "noplaylist": True,
             "socket_timeout": 20,
             "retries": 2,
+            "source_address": "0.0.0.0",  # Force IPv4 to avoid flagged cloud IPv6 ranges
         }
         if writable_cookies_file is not None:
             opts["cookiefile"] = str(writable_cookies_file)
         return opts
 
-    def _stage_cookies(self, temp_dir: Path) -> Path | None:
+    def _stage_cookies(self, temp_dir: Path, *, log_diagnostics: bool = False) -> Path | None:
         """Copy cookies.txt into the temp dir so read-only secret mounts never fail on write-back."""
         source = self._resolve_cookies_path()
         if source is None:
+            if log_diagnostics:
+                logger.info("No cookies.txt loaded for YouTube download")
             return None
+        if log_diagnostics:
+            logger.info("Loaded YouTube cookies file", extra=_inspect_cookies_file(source))
         staged = temp_dir / "cookies.txt"
         shutil.copyfile(source, staged)
         return staged
@@ -178,9 +237,7 @@ class YouTubeAudioService:
         url = f"https://www.youtube.com/watch?v={video_id}"
         temp_dir = self._create_temp_dir()
         try:
-            staged_cookies = self._stage_cookies(temp_dir)
-
-            # 1) Probe metadata first to enforce duration and live-stream limits before downloading.
+            staged_cookies = self._stage_cookies(temp_dir, log_diagnostics=True)
             probe_opts = self._build_base_opts(staged_cookies)
             probe_opts["skip_download"] = True
 
