@@ -22,7 +22,26 @@
 
 ---
 
-## 2. Deploying to Hugging Face Spaces (Free Docker Hosting)
+## 2. Production Deployment — Render (Active)
+
+Sahbna Bot is currently deployed on **Render** (Free Docker Web Service):
+- **Live URL:** `https://sahbna-bot.onrender.com`
+- **Health Endpoint:** `https://sahbna-bot.onrender.com/health` (`200 OK` JSON)
+- **Auto-Deploy:** Connected directly to `MHD-fawzy-sukkar/Sahbna_Bot` (`main` branch). Every `git push origin main` automatically rebuilds the `Dockerfile` and redeploys.
+- **Keep-Alive:** Configured on `cron-job.org` to send a `GET` ping every 10 minutes so the Free tier does not spin down after 15 minutes of inactivity.
+
+### Render Configuration Reference
+
+- **Runtime:** Docker (auto-detects `Dockerfile`)
+- **Environment Variables:**
+  - `BOT_TOKEN` = Telegram bot token
+  - `ENV` = `production`
+  - (`PORT` is automatically injected by Render and read by `app/core/config.py`.)
+- **Health Check Path:** `/health`
+
+---
+
+## 3. Optional Alternative — Hugging Face Spaces (Requires PRO for Docker SDK)
 
 This repository is pre-configured for Hugging Face Spaces:
 - `README.md` includes the required Hugging Face YAML metadata (`sdk: docker`, `app_port: 7860`).
@@ -60,15 +79,3 @@ This repository is pre-configured for Hugging Face Spaces:
 3. Open your bot in Telegram and send `/start` and `/ping` -> uptime and `production` environment confirm live deployment.
 
 > **Note on Free HF Spaces Sleep:** Free CPU Spaces sleep after ~48 hours of zero HTTP traffic. You can keep it awake with a free external uptime monitor (e.g., UptimeRobot or cron-job.org) pinging `https://<username>-<space-name>.hf.space/health` every 15–30 minutes.
-
----
-
-## 3. Deploying to Render
-
-1. Create a **New Web Service** connected to `MHD-fawzy-sukkar/Sahbna_Bot`.
-2. Runtime: **Docker** (auto-detects `Dockerfile`).
-3. Environment Variables:
-   - `BOT_TOKEN` = your bot token
-   - `ENV` = `production`
-   - (`PORT` is automatically provided by Render and read by `app/core/config.py`.)
-4. Health Check Path: `/health`.
