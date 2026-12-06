@@ -48,7 +48,7 @@ def _is_bot_detection_error(message: str) -> bool:
     )
 
 
-def _may_need_cookies(error: DownloadError) -> bool:
+def _can_retry_extraction(error: DownloadError) -> bool:
     message = str(error).lower()
     return _is_bot_detection_error(message) or any(
         reason in message for reason in (
@@ -57,6 +57,7 @@ def _may_need_cookies(error: DownloadError) -> bool:
             "sign in",
             "login required",
             "private video",
+            "http error 429",
         )
     )
 
@@ -199,6 +200,47 @@ class YtDlpAudioProvider:
             f"worstaudio{fits}/worstaudio"
         )
 
+    def _extract_audio(
+        self, session: ExitStack, url: str, video_id: str, options: dict[str, Any],
+        staged_cookies: Path | None, cancelled: threading.Event,
+    ) -> tuple[yt_dlp.YoutubeDL, dict[str, Any]]:
+        # A configured session can go straight to the TV player on Render,
+        # where an anonymous request has repeatedly received HTTP 429.
+        clients = ("tv_downgraded", None, "web") if staged_cookies else (None,)
+        for index, client in enumerate(clients):
+            if cancelled.is_set():
+                raise DownloadFailedError("Download cancelled.")
+            attempt_opts = options
+            if client:
+                youtube_args = {**options["extractor_args"]["youtube"], "player_client": [client]}
+                if client == "tv_downgraded":
+                    youtube_args["player_skip"] = ["initial_data"]
+                attempt_opts = {
+                    **options,
+                    "cookiefile": str(staged_cookies),
+                    "extractor_args": {"youtube": youtube_args},
+                }
+
+            started = time.perf_counter()
+            ydl = session.enter_context(yt_dlp.YoutubeDL(attempt_opts))
+            try:
+                metadata = ydl.extract_info(url, download=False)
+            except DownloadError as exc:
+                if index == len(clients) - 1 or not _can_retry_extraction(exc):
+                    raise
+                session.close()
+                continue
+            finally:
+                logger.info(
+                    "YouTube extraction attempt",
+                    extra={
+                        "video_id": video_id, "client": client or "public",
+                        "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                    },
+                )
+            return ydl, metadata
+        raise DownloadFailedError("No YouTube extraction attempt completed.")
+
     def _download_audio_sync(
         self, video_id: str, cancelled: threading.Event, queue_ms: int
     ) -> AudioAsset:
@@ -230,45 +272,8 @@ class YtDlpAudioProvider:
 
             t_probe_start = time.perf_counter()
             with ExitStack() as session:
-                try:
-                    ydl = session.enter_context(yt_dlp.YoutubeDL(dl_opts))
-                    meta = ydl.extract_info(url, download=False)
-                except DownloadError as exc:
-                    session.close()
-                    check_progress({})
-                    if not _may_need_cookies(exc):
-                        raise
-                    staged_cookies = self._cookie_resolver.stage_writable_copy(
-                        temp_dir, log_diagnostics=True
-                    )
-                    if staged_cookies is None:
-                        raise
-                    logger.info(
-                        "Retrying YouTube extraction with cookies", extra={"video_id": video_id}
-                    )
-                    for client in ("tv_downgraded", "web"):
-                        session.close()
-                        check_progress({})
-                        # Solve one player at a time to keep the JS process within
-                        # Render's container memory budget.
-                        auth_opts = {
-                            **dl_opts,
-                            "cookiefile": str(staged_cookies),
-                            "extractor_args": {
-                                "youtube": {"skip": ["translated_subs"], "player_client": [client]},
-                            },
-                        }
-                        ydl = session.enter_context(yt_dlp.YoutubeDL(auth_opts))
-                        try:
-                            meta = ydl.extract_info(url, download=False)
-                            break
-                        except DownloadError as auth_error:
-                            if client == "web" or not _may_need_cookies(auth_error):
-                                raise
-                            logger.info(
-                                "Retrying YouTube extraction with web player",
-                                extra={"video_id": video_id},
-                            )
+                cookies = self._cookie_resolver.stage_writable_copy(temp_dir)
+                ydl, meta = self._extract_audio(session, url, video_id, dl_opts, cookies, cancelled)
                 t_probe_end = time.perf_counter()
 
                 if not isinstance(meta, dict):

@@ -36,6 +36,7 @@ from app.modules.youtube.infrastructure.ffmpeg import FfmpegAudioConverter
 from app.modules.youtube.infrastructure.ytdlp_provider import YtDlpAudioProvider
 from app.modules.youtube.presentation.filters import (
     extract_youtube_query,
+    extract_youtube_video_id,
     is_bare_youtube_trigger,
 )
 from app.modules.youtube.presentation.handlers import YouTubeHandlers
@@ -61,6 +62,23 @@ class TestDomainAndPresentationHelpers(unittest.TestCase):
         self.assertFalse(is_bare_youtube_trigger("يوت انت عمري"))
         self.assertFalse(is_bare_youtube_trigger("مرحبا"))
         self.assertFalse(is_bare_youtube_trigger(None))
+
+    def test_video_links_resolve_only_to_valid_youtube_ids(self) -> None:
+        for url in (
+            "https://youtu.be/Vj35pfKvF08?si=share",
+            "https://music.youtube.com/watch?v=Vj35pfKvF08&list=PL123",
+            "www.youtube.com/shorts/Vj35pfKvF08",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(extract_youtube_video_id(url), "Vj35pfKvF08")
+        for url in (
+            "https://youtube.com.evil.example/watch?v=Vj35pfKvF08",
+            "https://youtube.com@evil.example/watch?v=Vj35pfKvF08",
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://youtu.be/invalid",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(extract_youtube_video_id(url))
 
     def test_collect_module_commands_includes_system_commands(self) -> None:
         names = [c.command for c in collect_module_commands()]
@@ -307,7 +325,7 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(asset.temp_dir.exists())
 
-    async def test_download_uses_cookies_only_when_anonymous_extraction_fails(self) -> None:
+    async def test_download_tries_configured_cookies_then_public_player(self) -> None:
         from app.modules.youtube.infrastructure import ytdlp_provider
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -317,16 +335,16 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
             anonymous, authenticated = MagicMock(), MagicMock()
             anonymous.__enter__.return_value = anonymous
             authenticated.__enter__.return_value = authenticated
-            anonymous.extract_info.side_effect = DownloadError("Requested format is not available")
-            authenticated.extract_info.return_value = {"is_live": True}
+            authenticated.extract_info.side_effect = DownloadError("Requested format is not available")
+            anonymous.extract_info.return_value = {"is_live": True}
 
             with patch.object(
-                ytdlp_provider.yt_dlp, "YoutubeDL", side_effect=[anonymous, authenticated]
+                ytdlp_provider.yt_dlp, "YoutubeDL", side_effect=[authenticated, anonymous]
             ) as factory, self.assertRaises(VideoUnavailableError):
                 await provider.download_audio("Vj35pfKvF08")
 
-            self.assertNotIn("cookiefile", factory.call_args_list[0].args[0])
-            self.assertIn("cookiefile", factory.call_args_list[1].args[0])
+            self.assertIn("cookiefile", factory.call_args_list[0].args[0])
+            self.assertNotIn("cookiefile", factory.call_args_list[1].args[0])
 
 
 class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
@@ -366,6 +384,21 @@ class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
         msg.reply.assert_awaited_once_with("جاري البحث... 🔍")
         status_msg.edit_text.assert_awaited_once()
         self.assertIsNotNone(status_msg.edit_text.await_args.kwargs["reply_markup"])
+
+    async def test_direct_link_reuses_a_cached_file_without_search(self) -> None:
+        self.cache.set("Vj35pfKvF08", "CACHED_ID")
+        status_msg = MagicMock(spec=Message, answer_audio=AsyncMock(), delete=AsyncMock())
+        msg = MagicMock(
+            spec=Message,
+            text="يوت https://youtu.be/Vj35pfKvF08",
+            reply=AsyncMock(return_value=status_msg),
+        )
+
+        await self.handlers.handle_search(msg)
+
+        self.mock_provider.search.assert_not_awaited()
+        self.mock_provider.download_audio.assert_not_awaited()
+        status_msg.answer_audio.assert_awaited_once_with(audio="CACHED_ID")
 
     async def test_cancel_restricts_other_users_and_allows_requester(self) -> None:
         other_cb = MagicMock(spec=CallbackQuery)

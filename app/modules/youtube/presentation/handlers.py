@@ -26,6 +26,7 @@ from app.modules.youtube.domain.errors import (
 )
 from app.modules.youtube.presentation.filters import (
     extract_youtube_query,
+    extract_youtube_video_id,
     is_bare_youtube_trigger,
 )
 from app.modules.youtube.presentation.keyboards import (
@@ -69,6 +70,13 @@ class YouTubeHandlers:
         """Search top 3 YouTube results and render an inline selection keyboard."""
         query = extract_youtube_query(message.text)
         if not query:
+            return
+
+        video_id = extract_youtube_video_id(query)
+        if video_id:
+            started = time.perf_counter()
+            status_msg = await message.reply("جاري التحميل... ⏳")
+            await self._deliver_with_lock(status_msg, video_id, started, already_waiting=True)
             return
 
         requester_id = message.from_user.id if message.from_user else 0
@@ -130,12 +138,18 @@ class YouTubeHandlers:
 
         started = time.perf_counter()
         await callback.answer()
-        video_id = payload.video_id
+        await self._deliver_with_lock(callback.message, payload.video_id, started)
+
+    async def _deliver_with_lock(
+        self, status_msg: Message, video_id: str, started: float, *, already_waiting: bool = False
+    ) -> None:
         lock = self._delivery_locks.setdefault(video_id, asyncio.Lock())
         async with lock:
-            await self._deliver_audio(callback.message, video_id, started)
+            await self._deliver_audio(status_msg, video_id, started, already_waiting=already_waiting)
 
-    async def _deliver_audio(self, status_msg: Message, video_id: str, started: float) -> None:
+    async def _deliver_audio(
+        self, status_msg: Message, video_id: str, started: float, *, already_waiting: bool
+    ) -> None:
         # Fast path: instant delivery from Telegram file_id cache.
         cached_file_id = self._fetch.get_cached_file_id(video_id)
         if cached_file_id is not None:
@@ -162,8 +176,9 @@ class YouTubeHandlers:
                 await self._show_delivery_error(status_msg, video_id, exc)
                 return
 
-        with contextlib.suppress(TelegramBadRequest):
-            await status_msg.edit_text("جاري التحميل... ⏳", reply_markup=None)
+        if not already_waiting:
+            with contextlib.suppress(TelegramBadRequest):
+                await status_msg.edit_text("جاري التحميل... ⏳", reply_markup=None)
 
         asset: AudioAsset | None = None
         try:
