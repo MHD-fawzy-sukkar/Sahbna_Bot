@@ -9,8 +9,10 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -60,15 +62,19 @@ class TestConfig(unittest.TestCase):
             self.assertTrue(settings.is_production)
 
     def test_main_exits_nonzero_without_bot_token(self) -> None:
+        project_root = str(Path(__file__).resolve().parent.parent)
         clean_env = {k: v for k, v in os.environ.items() if k.upper() != "BOT_TOKEN"}
-        result = subprocess.run(
-            [sys.executable, "-m", "app.main"],
-            env=clean_env,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+        clean_env["PYTHONPATH"] = project_root
+        with tempfile.TemporaryDirectory() as empty_cwd:
+            result = subprocess.run(
+                [sys.executable, "-m", "app.main"],
+                cwd=empty_cwd,
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
         self.assertEqual(result.returncode, 1)
         self.assertIn("BOT_TOKEN", result.stderr.upper())
 
