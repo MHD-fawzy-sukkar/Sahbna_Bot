@@ -1,0 +1,9 @@
+# Telegram Bot Framework (aiogram 3.x)
+aiogram>=3.15.0,<4.0.0
+
+# Async HTTP Server (Health Check) & Client
+aiohttp>=3.10.0,<4.0.0
+
+# Configuration Management & Validation
+pydantic>=2.9.0,<3.0.0
+pydantic-settings>=2.6.0,<3.0.0
