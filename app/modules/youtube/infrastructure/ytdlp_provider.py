@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,19 @@ def _is_bot_detection_error(message: str) -> bool:
         or "not a bot" in lowered
         or "confirm you’re not a bot" in lowered
         or "confirm you're not a bot" in lowered
+    )
+
+
+def _may_need_cookies(error: DownloadError) -> bool:
+    message = str(error).lower()
+    return _is_bot_detection_error(message) or any(
+        reason in message for reason in (
+            "requested format is not available",
+            "no video formats found",
+            "sign in",
+            "login required",
+            "private video",
+        )
     )
 
 
@@ -191,9 +205,6 @@ class YtDlpAudioProvider:
         phase = "extract"
         started = time.perf_counter()
         try:
-            staged_cookies = self._cookie_resolver.stage_writable_copy(
-                temp_dir, log_diagnostics=True
-            )
             def check_progress(status: dict[str, Any]) -> None:
                 if cancelled.is_set():
                     raise DownloadFailedError("Download cancelled.")
@@ -201,7 +212,7 @@ class YtDlpAudioProvider:
                 if downloaded > self._max_file_bytes:
                     raise FileTooLargeError("Audio exceeds Telegram's upload size limit.")
 
-            dl_opts = self._build_base_opts(staged_cookies)
+            dl_opts = self._build_base_opts()
             # Keep HLS audio available when YouTube provides no usable direct stream.
             dl_opts["extractor_args"]["youtube"]["skip"] = ["translated_subs"]
             dl_opts.update(
@@ -211,12 +222,32 @@ class YtDlpAudioProvider:
                     "progress_hooks": [check_progress],
                     "concurrent_fragment_downloads": 4,
                     "skip_unavailable_fragments": False,
+                    "no_warnings": False,
                 }
             )
 
             t_probe_start = time.perf_counter()
-            with yt_dlp.YoutubeDL(dl_opts) as ydl:
-                meta = ydl.extract_info(url, download=False)
+            with ExitStack() as session:
+                try:
+                    ydl = session.enter_context(yt_dlp.YoutubeDL(dl_opts))
+                    meta = ydl.extract_info(url, download=False)
+                except DownloadError as exc:
+                    session.close()
+                    check_progress({})
+                    if not _may_need_cookies(exc):
+                        raise
+                    staged_cookies = self._cookie_resolver.stage_writable_copy(
+                        temp_dir, log_diagnostics=True
+                    )
+                    if staged_cookies is None:
+                        raise
+                    logger.info(
+                        "Retrying YouTube extraction with cookies", extra={"video_id": video_id}
+                    )
+                    ydl = session.enter_context(
+                        yt_dlp.YoutubeDL({**dl_opts, "cookiefile": str(staged_cookies)})
+                    )
+                    meta = ydl.extract_info(url, download=False)
                 t_probe_end = time.perf_counter()
 
                 if not isinstance(meta, dict):

@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.types import CallbackQuery, Message, User
+from yt_dlp.utils import DownloadError
 
 from app.core.loader import collect_module_commands
 from app.modules.youtube.application.use_cases import (
@@ -287,6 +288,27 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
             provider.cleanup(asset.temp_dir)
 
         self.assertFalse(asset.temp_dir.exists())
+
+    async def test_download_uses_cookies_only_when_anonymous_extraction_fails(self) -> None:
+        from app.modules.youtube.infrastructure import ytdlp_provider
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cookies = Path(tmp) / "cookies.txt"
+            cookies.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            provider = YtDlpAudioProvider(cookie_resolver=CookieResolver(str(cookies)))
+            anonymous, authenticated = MagicMock(), MagicMock()
+            anonymous.__enter__.return_value = anonymous
+            authenticated.__enter__.return_value = authenticated
+            anonymous.extract_info.side_effect = DownloadError("Requested format is not available")
+            authenticated.extract_info.return_value = {"is_live": True}
+
+            with patch.object(
+                ytdlp_provider.yt_dlp, "YoutubeDL", side_effect=[anonymous, authenticated]
+            ) as factory, self.assertRaises(VideoUnavailableError):
+                await provider.download_audio("Vj35pfKvF08")
+
+            self.assertNotIn("cookiefile", factory.call_args_list[0].args[0])
+            self.assertIn("cookiefile", factory.call_args_list[1].args[0])
 
 
 class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
