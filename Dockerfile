@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    DENO_V8_FLAGS="--max-old-space-size=128" \
+    DENO_V8_FLAGS="--max-old-space-size=256,--max-semi-space-size=8" \
     ENV=production \
     PORT=7860
 
