@@ -16,11 +16,11 @@ import yt_dlp
 from yt_dlp.utils import DownloadError
 
 from app.modules.youtube.schemas import (
-    MAX_AUDIO_DURATION_SECONDS,
+    MAX_TELEGRAM_AUDIO_BYTES,
     BotBlockedError,
     DownloadedAudio,
     DownloadFailedError,
-    VideoTooLongError,
+    FileTooLargeError,
     VideoUnavailableError,
     YouTubeTrack,
     is_valid_video_id,
@@ -28,7 +28,6 @@ from app.modules.youtube.schemas import (
 
 logger = logging.getLogger(__name__)
 
-_MAX_TELEGRAM_AUDIO_BYTES = 50 * 1024 * 1024  # Telegram Bot API 50 MB limit
 _MAX_CONCURRENT_DOWNLOADS = 2  # Protects 512 MB RAM containers from OOM
 _DEFAULT_COOKIE_CANDIDATES: tuple[Path, ...] = (
     Path("/etc/secrets/cookies.txt"),
@@ -97,11 +96,11 @@ class YouTubeAudioService:
     def __init__(
         self,
         cookies_path: str | None = None,
-        max_duration_seconds: int = MAX_AUDIO_DURATION_SECONDS,
+        max_file_bytes: int = MAX_TELEGRAM_AUDIO_BYTES,
         max_concurrent_downloads: int = _MAX_CONCURRENT_DOWNLOADS,
     ) -> None:
         self._cookies_path = cookies_path
-        self._max_duration_seconds = max_duration_seconds
+        self._max_file_bytes = max_file_bytes
         self._download_semaphore = asyncio.Semaphore(max_concurrent_downloads)
 
     def _resolve_cookies_path(self) -> Path | None:
@@ -240,19 +239,22 @@ class YouTubeAudioService:
         try:
             staged_cookies = self._stage_cookies(temp_dir, log_diagnostics=True)
 
-            # Single YoutubeDL instance: prefer native 128kbps m4a (zero ffmpeg transcode -> ~10x faster on 0.1 vCPU).
+            # Smart single-pass format selector:
+            # - Songs up to ~50 min -> 128kbps native .m4a (zero ffmpeg transcode).
+            # - Long tracks (1h-2h+) -> automatically picks lower-bitrate native .m4a (<49 MB, still zero transcode).
             output_template = str(temp_dir / f"{video_id}.%(ext)s")
             dl_opts = self._build_base_opts(staged_cookies)
             dl_opts.update(
                 {
                     "format": (
-                        "bestaudio[ext=m4a][filesize<50M]/"
-                        "bestaudio[ext=m4a]/"
-                        "bestaudio[filesize<50M]/"
-                        "bestaudio/best"
+                        "bestaudio[ext=m4a][filesize<49M]/"
+                        "bestaudio[ext=m4a][filesize_approx<49M]/"
+                        "bestaudio[filesize<49M]/"
+                        "bestaudio[filesize_approx<49M]/"
+                        "worstaudio[ext=m4a]/"
+                        "worstaudio/best"
                     ),
                     "outtmpl": output_template,
-                    "max_filesize": _MAX_TELEGRAM_AUDIO_BYTES,
                     "concurrent_fragment_downloads": 4,
                 }
             )
@@ -266,21 +268,20 @@ class YouTubeAudioService:
                 if meta.get("is_live"):
                     raise VideoUnavailableError("Live streams cannot be downloaded.")
 
+                estimated_size = meta.get("filesize") or meta.get("filesize_approx")
+                if isinstance(estimated_size, (int, float)) and estimated_size > self._max_file_bytes:
+                    raise FileTooLargeError("Selected audio stream exceeds Telegram 50 MB limit.")
+
                 raw_duration = meta.get("duration")
                 duration_seconds = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
-                if duration_seconds is not None and duration_seconds > self._max_duration_seconds:
-                    raise VideoTooLongError(
-                        duration_seconds=duration_seconds,
-                        max_seconds=self._max_duration_seconds,
-                    )
 
                 # 2) Reuse extracted metadata to download immediately without a second extract_info call.
                 dl_info = ydl.process_ie_result(meta, download=True) or meta
 
             audio_path = self._resolve_or_convert_audio(temp_dir, video_id)
 
-            if audio_path.stat().st_size > _MAX_TELEGRAM_AUDIO_BYTES:
-                raise DownloadFailedError("Audio file exceeds Telegram 50 MB limit.")
+            if audio_path.stat().st_size > self._max_file_bytes:
+                raise FileTooLargeError("Audio file exceeds Telegram 50 MB limit.")
 
             title = str(dl_info.get("track") or dl_info.get("title") or video_id).strip()
             performer = str(
@@ -305,7 +306,7 @@ class YouTubeAudioService:
                 performer=performer,
                 duration_seconds=resolved_duration,
             )
-        except (VideoTooLongError, VideoUnavailableError, BotBlockedError, DownloadFailedError):
+        except (FileTooLargeError, VideoUnavailableError, BotBlockedError, DownloadFailedError):
             self.cleanup(temp_dir)
             raise
         except DownloadError as exc:

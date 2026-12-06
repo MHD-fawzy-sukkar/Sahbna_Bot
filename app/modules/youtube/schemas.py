@@ -7,22 +7,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
-MAX_AUDIO_DURATION_SECONDS = 15 * 60  # 15 minutes (protects 512MB RAM free tier)
+MAX_TELEGRAM_AUDIO_BYTES = 49 * 1024 * 1024  # Safe margin under Telegram Bot API's 50 MB upload cap
 
 
 class YouTubeError(Exception):
     """Base domain error for YouTube audio operations."""
 
 
-class VideoTooLongError(YouTubeError):
-    """Raised when the requested video exceeds the allowed duration limit."""
-
-    def __init__(self, duration_seconds: int, max_seconds: int = MAX_AUDIO_DURATION_SECONDS) -> None:
-        self.duration_seconds = duration_seconds
-        self.max_seconds = max_seconds
-        super().__init__(
-            f"Video duration ({duration_seconds}s) exceeds limit ({max_seconds}s)."
-        )
+class FileTooLargeError(YouTubeError):
+    """Raised when even the smallest available audio stream exceeds Telegram's 50 MB limit."""
 
 
 class VideoUnavailableError(YouTubeError):

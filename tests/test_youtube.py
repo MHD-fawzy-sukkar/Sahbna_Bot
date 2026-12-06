@@ -14,7 +14,6 @@ from app.core.config import Settings
 from app.core.loader import collect_module_commands
 from app.modules.youtube.router import (
     _file_id_cache,
-    _known_durations,
     build_results_keyboard,
     extract_youtube_query,
     handle_bare_youtube_trigger,
@@ -26,7 +25,7 @@ from app.modules.youtube.router import (
 from app.modules.youtube.schemas import (
     BotBlockedError,
     DownloadedAudio,
-    VideoTooLongError,
+    FileTooLargeError,
     VideoUnavailableError,
     YouTubeTrack,
     format_duration,
@@ -131,12 +130,12 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(results[0].video_id, "dQw4w9WgXcQ")
             self.assertEqual(results[0].duration_seconds, 212)
 
-    async def test_download_rejects_videos_over_15_minutes(self) -> None:
-        class LongVideoYDL:
+    async def test_download_rejects_files_exceeding_telegram_50mb_limit(self) -> None:
+        class OversizedYDL:
             def __init__(self, _opts: dict[str, Any]) -> None:
                 pass
 
-            def __enter__(self) -> LongVideoYDL:
+            def __enter__(self) -> OversizedYDL:
                 return self
 
             def __exit__(self, *_args: object) -> None:
@@ -144,12 +143,18 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
 
             def extract_info(self, _url: str, download: bool = False) -> dict[str, Any]:
                 if download:
-                    raise AssertionError("Should not download videos longer than 15 minutes")
-                return {"id": "dQw4w9WgXcQ", "title": "Too Long", "duration": 901, "is_live": False}
+                    raise AssertionError("Should not download files larger than Telegram 50 MB limit")
+                return {
+                    "id": "dQw4w9WgXcQ",
+                    "title": "6 Hour Concert",
+                    "duration": 21600,
+                    "filesize": 60 * 1024 * 1024,
+                    "is_live": False,
+                }
 
         service = YouTubeAudioService()
-        with patch("app.modules.youtube.service.yt_dlp.YoutubeDL", LongVideoYDL):
-            with self.assertRaises(VideoTooLongError):
+        with patch("app.modules.youtube.service.yt_dlp.YoutubeDL", OversizedYDL):
+            with self.assertRaises(FileTooLargeError):
                 await service.download_audio("dQw4w9WgXcQ")
 
     async def test_download_rejects_live_streams(self) -> None:
@@ -221,11 +226,9 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
 class TestYouTubeRouter(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         _file_id_cache.clear()
-        _known_durations.clear()
 
     def tearDown(self) -> None:
         _file_id_cache.clear()
-        _known_durations.clear()
 
     async def test_bare_trigger_handler_replies_prompt(self) -> None:
         msg = MagicMock(spec=Message)
