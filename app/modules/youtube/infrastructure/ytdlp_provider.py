@@ -244,10 +244,29 @@ class YtDlpAudioProvider:
                     logger.info(
                         "Retrying YouTube extraction with cookies", extra={"video_id": video_id}
                     )
-                    ydl = session.enter_context(
-                        yt_dlp.YoutubeDL({**dl_opts, "cookiefile": str(staged_cookies)})
-                    )
-                    meta = ydl.extract_info(url, download=False)
+                    for client in ("tv_downgraded", "web"):
+                        session.close()
+                        check_progress({})
+                        # Solve one player at a time to keep the JS process within
+                        # Render's container memory budget.
+                        auth_opts = {
+                            **dl_opts,
+                            "cookiefile": str(staged_cookies),
+                            "extractor_args": {
+                                "youtube": {"skip": ["translated_subs"], "player_client": [client]},
+                            },
+                        }
+                        ydl = session.enter_context(yt_dlp.YoutubeDL(auth_opts))
+                        try:
+                            meta = ydl.extract_info(url, download=False)
+                            break
+                        except DownloadError as auth_error:
+                            if client == "web" or not _may_need_cookies(auth_error):
+                                raise
+                            logger.info(
+                                "Retrying YouTube extraction with web player",
+                                extra={"video_id": video_id},
+                            )
                 t_probe_end = time.perf_counter()
 
                 if not isinstance(meta, dict):
