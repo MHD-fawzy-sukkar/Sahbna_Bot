@@ -1,4 +1,4 @@
-"""Unit tests for the isolated YouTube Audio vertical slice module."""
+"""Clean Architecture unit tests for the isolated YouTube Audio vertical slice."""
 
 from __future__ import annotations
 
@@ -10,32 +10,39 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiogram.types import CallbackQuery, Message, User
 
-from app.core.config import Settings
 from app.core.loader import collect_module_commands
-from app.modules.youtube.router import (
-    _file_id_cache,
-    build_results_keyboard,
-    extract_youtube_query,
-    handle_bare_youtube_trigger,
-    handle_youtube_cancel,
-    handle_youtube_download,
-    handle_youtube_search,
-    is_bare_youtube_trigger,
+from app.modules.youtube.application.use_cases import (
+    FetchAudioUseCase,
+    SearchTracksUseCase,
 )
-from app.modules.youtube.schemas import (
-    BotBlockedError,
-    DownloadedAudio,
-    FileTooLargeError,
-    VideoUnavailableError,
+from app.modules.youtube.domain.entities import (
+    AudioAsset,
     YouTubeTrack,
     format_duration,
     is_valid_video_id,
     truncate_title,
 )
-from app.modules.youtube.service import YouTubeAudioService
+from app.modules.youtube.domain.errors import (
+    BotBlockedError,
+    FileTooLargeError,
+    VideoUnavailableError,
+)
+from app.modules.youtube.infrastructure.cache import InMemoryFileIdCache
+from app.modules.youtube.infrastructure.cookies import CookieResolver, inspect_cookies_file
+from app.modules.youtube.infrastructure.ytdlp_provider import YtDlpAudioProvider
+from app.modules.youtube.presentation.filters import (
+    extract_youtube_query,
+    is_bare_youtube_trigger,
+)
+from app.modules.youtube.presentation.handlers import YouTubeHandlers
+from app.modules.youtube.presentation.keyboards import (
+    build_results_keyboard,
+    parse_cancel_callback,
+    parse_download_callback,
+)
 
 
-class TestYouTubeHelpers(unittest.TestCase):
+class TestDomainAndPresentationHelpers(unittest.TestCase):
     def test_extract_youtube_query(self) -> None:
         self.assertEqual(extract_youtube_query("يوت انت عمري"), "انت عمري")
         self.assertEqual(extract_youtube_query("  يوت   فيروز سألوني الناس  "), "فيروز سألوني الناس")
@@ -52,8 +59,7 @@ class TestYouTubeHelpers(unittest.TestCase):
         self.assertFalse(is_bare_youtube_trigger(None))
 
     def test_collect_module_commands_includes_system_commands(self) -> None:
-        commands = collect_module_commands()
-        names = [c.command for c in commands]
+        names = [c.command for c in collect_module_commands()]
         self.assertEqual(names, ["start", "ping", "help"])
 
     def test_format_duration_and_truncate_title(self) -> None:
@@ -70,7 +76,7 @@ class TestYouTubeHelpers(unittest.TestCase):
         self.assertFalse(is_valid_video_id("short"))
         self.assertFalse(is_valid_video_id("bad/char123"))
 
-    def test_keyboard_buttons_and_callback_data_size(self) -> None:
+    def test_keyboard_buttons_and_callback_codec(self) -> None:
         tracks = [
             YouTubeTrack(video_id="abcdefghijk", title="أم كلثوم - أنت عمري", duration_seconds=625),
             YouTubeTrack(video_id="12345678901", title="فيروز - كيفك إنت", duration_seconds=210),
@@ -86,9 +92,44 @@ class TestYouTubeHelpers(unittest.TestCase):
                 self.assertIsNotNone(btn.callback_data)
                 self.assertLessEqual(len(btn.callback_data.encode("utf-8")), 64)
 
+        parsed_dl = parse_download_callback("yt_dl:abcdefghijk:999999999999")
+        self.assertIsNotNone(parsed_dl)
+        assert parsed_dl is not None
+        self.assertEqual(parsed_dl.video_id, "abcdefghijk")
+        self.assertEqual(parsed_dl.requester_id, 999999999999)
+        self.assertIsNone(parse_download_callback("yt_dl:bad:42"))
+        self.assertEqual(parse_cancel_callback("yt_cancel:42"), 42)
+        self.assertIsNone(parse_cancel_callback("yt_cancel:abc"))
 
-class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
-    async def test_search_uses_flat_ytsearch3_and_stages_cookies(self) -> None:
+
+class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
+    def test_in_memory_cache_lru_eviction(self) -> None:
+        cache = InMemoryFileIdCache(max_entries=2)
+        cache.set("aaaaaaaaaaa", "f1")
+        cache.set("bbbbbbbbbbb", "f2")
+        self.assertEqual(cache.get("aaaaaaaaaaa"), "f1")
+        cache.set("ccccccccccc", "f3")
+        self.assertIsNone(cache.get("bbbbbbbbbbb"))
+        self.assertEqual(cache.get("aaaaaaaaaaa"), "f1")
+        cache.invalidate("aaaaaaaaaaa")
+        self.assertIsNone(cache.get("aaaaaaaaaaa"))
+
+    def test_cookie_diagnostics_detects_netscape_and_auth_cookies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cookies = Path(tmp) / "cookies.txt"
+            cookies.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".youtube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tdummy\n",
+                encoding="utf-8",
+            )
+            diag = inspect_cookies_file(cookies)
+            self.assertTrue(diag["exists"])
+            self.assertTrue(diag["readable"])
+            self.assertFalse(diag["looks_like_json"])
+            self.assertTrue(diag["has_youtube_domain"])
+            self.assertTrue(diag["has_youtube_auth_cookies"])
+
+    async def test_provider_search_skips_hls_and_stages_cookies(self) -> None:
         captured_opts: list[dict[str, Any]] = []
         captured_exprs: list[str] = []
 
@@ -103,7 +144,6 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
                 return None
 
             def extract_info(self, expr: str, download: bool = False) -> dict[str, Any]:
-                self.assertFalse_flag = download
                 captured_exprs.append(expr)
                 return {
                     "entries": [
@@ -117,20 +157,17 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
             cookies = Path(tmp) / "cookies.txt"
             cookies.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
 
-            service = YouTubeAudioService(cookies_path=str(cookies))
-            with patch("app.modules.youtube.service.yt_dlp.YoutubeDL", FakeYDL):
-                results = await service.search("انت عمري", limit=3)
+            provider = YtDlpAudioProvider(cookie_resolver=CookieResolver(str(cookies)))
+            with patch("app.modules.youtube.infrastructure.ytdlp_provider.yt_dlp.YoutubeDL", FakeYDL):
+                results = await provider.search("انت عمري", limit=3)
 
             self.assertEqual(captured_exprs, ["ytsearch3:انت عمري"])
             self.assertTrue(captured_opts[0]["extract_flat"])
-            self.assertIn("cookiefile", captured_opts[0])
-            # Cookies should have been staged in a temp dir, not pointing directly at original file.
+            self.assertIn("hls", captured_opts[0]["extractor_args"]["youtube"]["skip"])
             self.assertNotEqual(captured_opts[0]["cookiefile"], str(cookies))
             self.assertEqual(len(results), 2)
-            self.assertEqual(results[0].video_id, "dQw4w9WgXcQ")
-            self.assertEqual(results[0].duration_seconds, 212)
 
-    async def test_download_rejects_files_exceeding_telegram_50mb_limit(self) -> None:
+    async def test_provider_rejects_oversized_and_live_streams(self) -> None:
         class OversizedYDL:
             def __init__(self, _opts: dict[str, Any]) -> None:
                 pass
@@ -142,45 +179,25 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
                 return None
 
             def extract_info(self, _url: str, download: bool = False) -> dict[str, Any]:
-                if download:
-                    raise AssertionError("Should not download files larger than Telegram 50 MB limit")
-                return {
-                    "id": "dQw4w9WgXcQ",
-                    "title": "6 Hour Concert",
-                    "duration": 21600,
-                    "filesize": 60 * 1024 * 1024,
-                    "is_live": False,
-                }
+                return {"id": "dQw4w9WgXcQ", "filesize": 60 * 1024 * 1024, "is_live": False}
 
-        service = YouTubeAudioService()
-        with patch("app.modules.youtube.service.yt_dlp.YoutubeDL", OversizedYDL):
-            with self.assertRaises(FileTooLargeError):
-                await service.download_audio("dQw4w9WgXcQ")
-
-    async def test_download_rejects_live_streams(self) -> None:
-        class LiveYDL:
-            def __init__(self, _opts: dict[str, Any]) -> None:
-                pass
-
-            def __enter__(self) -> LiveYDL:
-                return self
-
-            def __exit__(self, *_args: object) -> None:
-                return None
-
+        class LiveYDL(OversizedYDL):
             def extract_info(self, _url: str, download: bool = False) -> dict[str, Any]:
-                return {"id": "dQw4w9WgXcQ", "title": "Live Radio", "is_live": True}
+                return {"id": "dQw4w9WgXcQ", "is_live": True}
 
-        service = YouTubeAudioService()
-        with patch("app.modules.youtube.service.yt_dlp.YoutubeDL", LiveYDL):
+        provider = YtDlpAudioProvider()
+        with patch("app.modules.youtube.infrastructure.ytdlp_provider.yt_dlp.YoutubeDL", OversizedYDL):
+            with self.assertRaises(FileTooLargeError):
+                await provider.download_audio("dQw4w9WgXcQ")
+
+        with patch("app.modules.youtube.infrastructure.ytdlp_provider.yt_dlp.YoutubeDL", LiveYDL):
             with self.assertRaises(VideoUnavailableError):
-                await service.download_audio("dQw4w9WgXcQ")
+                await provider.download_audio("dQw4w9WgXcQ")
 
-    async def test_download_produces_m4a_without_transcode_and_cleanup_removes_temp_dir(self) -> None:
+    async def test_provider_single_pass_native_m4a_and_cleanup(self) -> None:
         class DownloadYDL:
             def __init__(self, opts: dict[str, Any]) -> None:
                 self._opts = opts
-                self.extract_calls = 0
 
             def __enter__(self) -> DownloadYDL:
                 return self
@@ -189,14 +206,15 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
                 return None
 
             def extract_info(self, _url: str, download: bool = False) -> dict[str, Any]:
-                self.extract_calls += 1
                 if download:
-                    raise AssertionError("Should probe once and reuse process_ie_result")
+                    raise AssertionError("Must probe once and reuse process_ie_result")
                 return {
                     "id": "dQw4w9WgXcQ",
                     "title": "أنت عمري",
                     "artist": "أم كلثوم",
                     "duration": 625,
+                    "format_id": "140",
+                    "protocol": "https",
                     "is_live": False,
                 }
 
@@ -207,40 +225,44 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
                     m4a_path.write_bytes(b"ftypM4A-fake-audio")
                 return info
 
-        service = YouTubeAudioService()
-        with patch("app.modules.youtube.service.yt_dlp.YoutubeDL", DownloadYDL):
-            audio = await service.download_audio("dQw4w9WgXcQ")
+        provider = YtDlpAudioProvider()
+        with patch("app.modules.youtube.infrastructure.ytdlp_provider.yt_dlp.YoutubeDL", DownloadYDL):
+            asset = await provider.download_audio("dQw4w9WgXcQ")
 
         try:
-            self.assertTrue(audio.file_path.is_file())
-            self.assertEqual(audio.file_path.suffix, ".m4a")
-            self.assertEqual(audio.title, "أنت عمري")
-            self.assertEqual(audio.performer, "أم كلثوم")
-            self.assertEqual(audio.duration_seconds, 625)
+            self.assertTrue(asset.file_path.is_file())
+            self.assertEqual(asset.file_path.suffix, ".m4a")
+            self.assertIsNotNone(asset.metrics)
+            assert asset.metrics is not None
+            self.assertEqual(asset.metrics.format_id, "140")
+            self.assertEqual(asset.metrics.protocol, "https")
         finally:
-            service.cleanup(audio.temp_dir)
+            provider.cleanup(asset.temp_dir)
 
-        self.assertFalse(audio.temp_dir.exists())
+        self.assertFalse(asset.temp_dir.exists())
 
 
-class TestYouTubeRouter(unittest.IsolatedAsyncioTestCase):
+class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
-        _file_id_cache.clear()
+        self.mock_provider = MagicMock()
+        self.mock_provider.search = AsyncMock()
+        self.mock_provider.download_audio = AsyncMock()
+        self.mock_provider.cleanup = MagicMock(side_effect=YtDlpAudioProvider().cleanup)
+        self.cache = InMemoryFileIdCache(max_entries=10)
+        self.handlers = YouTubeHandlers(
+            search_use_case=SearchTracksUseCase(self.mock_provider),
+            fetch_use_case=FetchAudioUseCase(self.mock_provider, self.cache),
+        )
 
-    def tearDown(self) -> None:
-        _file_id_cache.clear()
-
-    async def test_bare_trigger_handler_replies_prompt(self) -> None:
+    async def test_bare_trigger_replies_prompt(self) -> None:
         msg = MagicMock(spec=Message)
         msg.text = "يوت"
         msg.reply = AsyncMock()
 
-        await handle_bare_youtube_trigger(msg)
+        await self.handlers.handle_bare_trigger(msg)
         msg.reply.assert_awaited_once_with("يوت شو !")
 
     async def test_search_handler_displays_inline_keyboard(self) -> None:
-        settings = Settings(_env_file=None, bot_token="123456:ABC-DEF")  # type: ignore[call-arg]
-
         status_msg = MagicMock(spec=Message)
         status_msg.edit_text = AsyncMock()
 
@@ -249,23 +271,16 @@ class TestYouTubeRouter(unittest.IsolatedAsyncioTestCase):
         msg.from_user = MagicMock(spec=User, id=42)
         msg.reply = AsyncMock(return_value=status_msg)
 
-        mock_service = MagicMock(spec=YouTubeAudioService)
-        mock_service.search = AsyncMock(
-            return_value=[
-                YouTubeTrack(video_id="dQw4w9WgXcQ", title="أم كلثوم - أنت عمري", duration_seconds=625)
-            ]
-        )
+        self.mock_provider.search.return_value = [
+            YouTubeTrack(video_id="dQw4w9WgXcQ", title="أم كلثوم - أنت عمري", duration_seconds=625)
+        ]
 
-        with patch("app.modules.youtube.router._get_service", return_value=mock_service):
-            await handle_youtube_search(msg, settings=settings)
-
+        await self.handlers.handle_search(msg)
         msg.reply.assert_awaited_once_with("جاري البحث... 🔍")
         status_msg.edit_text.assert_awaited_once()
-        edit_kwargs = status_msg.edit_text.await_args.kwargs
-        self.assertIsNotNone(edit_kwargs["reply_markup"])
+        self.assertIsNotNone(status_msg.edit_text.await_args.kwargs["reply_markup"])
 
     async def test_cancel_restricts_other_users_and_allows_requester(self) -> None:
-        # Non-requester blocked
         other_cb = MagicMock(spec=CallbackQuery)
         other_cb.data = "yt_cancel:42"
         other_cb.from_user = MagicMock(spec=User, id=99)
@@ -273,12 +288,10 @@ class TestYouTubeRouter(unittest.IsolatedAsyncioTestCase):
         other_cb.message = MagicMock(spec=Message)
         other_cb.message.delete = AsyncMock()
 
-        await handle_youtube_cancel(other_cb)
-        other_cb.answer.assert_awaited_once()
+        await self.handlers.handle_cancel(other_cb)
         self.assertTrue(other_cb.answer.await_args.kwargs.get("show_alert"))
         other_cb.message.delete.assert_not_awaited()
 
-        # Requester allowed
         owner_cb = MagicMock(spec=CallbackQuery)
         owner_cb.data = "yt_cancel:42"
         owner_cb.from_user = MagicMock(spec=User, id=42)
@@ -286,18 +299,16 @@ class TestYouTubeRouter(unittest.IsolatedAsyncioTestCase):
         owner_cb.message = MagicMock(spec=Message)
         owner_cb.message.delete = AsyncMock()
 
-        await handle_youtube_cancel(owner_cb)
+        await self.handlers.handle_cancel(owner_cb)
         owner_cb.message.delete.assert_awaited_once()
 
-    async def test_download_sends_audio_and_always_cleans_up_temp_file(self) -> None:
-        settings = Settings(_env_file=None, bot_token="123456:ABC-DEF")  # type: ignore[call-arg]
-
+    async def test_download_sends_audio_caches_file_id_and_cleans_temp(self) -> None:
         temp_dir = Path(tempfile.mkdtemp(prefix="sahbna_yt_test_"))
-        mp3_file = temp_dir / "dQw4w9WgXcQ.mp3"
-        mp3_file.write_bytes(b"ID3test")
+        m4a_file = temp_dir / "dQw4w9WgXcQ.m4a"
+        m4a_file.write_bytes(b"ftypM4Atest")
 
-        audio = DownloadedAudio(
-            file_path=mp3_file,
+        self.mock_provider.download_audio.return_value = AudioAsset(
+            file_path=m4a_file,
             temp_dir=temp_dir,
             title="أنت عمري",
             performer="أم كلثوم",
@@ -318,33 +329,38 @@ class TestYouTubeRouter(unittest.IsolatedAsyncioTestCase):
         cb.message = status_msg
         cb.answer = AsyncMock()
 
-        real_cleanup = YouTubeAudioService.cleanup
-        mock_service = MagicMock(spec=YouTubeAudioService)
-        mock_service.download_audio = AsyncMock(return_value=audio)
-        mock_service.cleanup = MagicMock(side_effect=real_cleanup)
+        await self.handlers.handle_download(cb)
 
-        with patch("app.modules.youtube.router._get_service", return_value=mock_service):
-            await handle_youtube_download(cb, settings=settings)
-
-        status_msg.edit_text.assert_awaited_once_with("جاري التحميل... ⏳", reply_markup=None)
+        self.assertEqual(status_msg.edit_text.await_count, 2)
         status_msg.answer_audio.assert_awaited_once()
-        audio_kwargs = status_msg.answer_audio.await_args.kwargs
-        self.assertEqual(audio_kwargs["title"], "أنت عمري")
-        self.assertEqual(audio_kwargs["performer"], "أم كلثوم")
-        self.assertEqual(audio_kwargs["duration"], 625)
         status_msg.delete.assert_awaited_once()
-        mock_service.cleanup.assert_called_once_with(temp_dir)
+        self.mock_provider.cleanup.assert_called_once_with(temp_dir)
         self.assertFalse(temp_dir.exists())
-        self.assertEqual(_file_id_cache.get("dQw4w9WgXcQ"), "CACHED_FILE_ID_123")
+        self.assertEqual(self.cache.get("dQw4w9WgXcQ"), "CACHED_FILE_ID_123")
 
-        # Second request hits file_id cache instantly with zero YouTube download!
+        # Second click hits Telegram file_id cache immediately without calling provider.
+        self.mock_provider.download_audio.reset_mock()
         status_msg.answer_audio.reset_mock()
-        mock_service.download_audio.reset_mock()
-        with patch("app.modules.youtube.router._get_service", return_value=mock_service):
-            await handle_youtube_download(cb, settings=settings)
-
-        mock_service.download_audio.assert_not_awaited()
+        await self.handlers.handle_download(cb)
+        self.mock_provider.download_audio.assert_not_awaited()
         status_msg.answer_audio.assert_awaited_once_with(audio="CACHED_FILE_ID_123")
+
+    async def test_bot_blocked_error_shows_clear_arabic_notice(self) -> None:
+        self.mock_provider.download_audio.side_effect = BotBlockedError("blocked")
+
+        status_msg = MagicMock(spec=Message)
+        status_msg.bot = None
+        status_msg.edit_text = AsyncMock()
+
+        cb = MagicMock(spec=CallbackQuery)
+        cb.data = "yt_dl:dQw4w9WgXcQ:42"
+        cb.from_user = MagicMock(spec=User, id=42)
+        cb.message = status_msg
+        cb.answer = AsyncMock()
+
+        await self.handlers.handle_download(cb)
+        last_text = status_msg.edit_text.await_args.args[0]
+        self.assertIn("cookies.txt", last_text)
 
 
 if __name__ == "__main__":

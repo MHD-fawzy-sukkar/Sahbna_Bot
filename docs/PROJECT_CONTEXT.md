@@ -25,7 +25,7 @@
 | `app/core/loader.py` | `discover_and_register_modules(dp)` — scans `app/modules/*/router.py` alphabetically and calls `dp.include_router(router)`. |
 | `app/middlewares/error_handler.py` | `ErrorHandlerMiddleware` registered on `dp.update.outer_middleware`. Catches unhandled exceptions, logs structured context, sends generic user fallback notice, re-raises `asyncio.CancelledError`. |
 | `app/modules/system/router.py` | First isolated vertical slice: `/start` and `/ping` (reports status, uptime, env). |
-| `app/modules/youtube/` | Isolated vertical slice (`router.py`, `service.py`, `schemas.py`): Arabic `"يوت"` / `"يوت <query>"` top-3 inline search + zero-transcode native `.m4a` download (<49 MB smart format selector, no duration cap, Telegram `file_id` LRU cache, `/tmp` cleanup, auto cookies). |
+| `app/modules/youtube/` | Clean Architecture vertical slice (`domain/`, `application/`, `infrastructure/`, `presentation/`, `router.py` composition root): Arabic `"يوت"` / `"يوت <query>"` top-3 inline search + single-pass HTTPS native `.m4a` download (<49 MB, skip HLS, IPv4, 10MB chunks, `DENO_V8_FLAGS` 128MB cap, Telegram `file_id` LRU cache, guaranteed `/tmp` cleanup). |
 | `Dockerfile` | `python:3.11-slim`, non-root `appuser` (UID `1000`), port `7860`, stdlib `HEALTHCHECK`, exec-form `CMD ["python", "-m", "app.main"]`. |
 | `.github/workflows/deploy-hf.yml` | Auto-syncs `main` to Hugging Face Spaces when `HF_TOKEN` & `HF_SPACE_REPO` secrets are configured. |
 | `tests/test_foundation.py` | Automated `unittest` suite covering config, logging, live health server, error boundary (unit + end-to-end `dp.feed_update`), module auto-discovery, and `/start` + `/ping`. |

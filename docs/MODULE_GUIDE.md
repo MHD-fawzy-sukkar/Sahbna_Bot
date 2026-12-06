@@ -2,16 +2,18 @@
 
 Sahbna Bot uses automatic module discovery ([app/core/loader.py](../app/core/loader.py)). You can add a new feature without editing `app/main.py` or any other existing module.
 
-## 1. Folder Structure
+## 1. Folder Structure (Vertical Slice + Clean Architecture)
 
-Create a self-contained directory under `app/modules/<feature_name>/`:
+For simple slices (e.g. `system`), a single `router.py` is enough. For feature-rich slices (e.g. `youtube`, `ai`, `scheduler`), use **Clean Architecture** inside the vertical slice:
 
 ```text
 app/modules/<feature_name>/
-├── __init__.py       # Optional exports
-├── router.py         # REQUIRED: defines `router = Router(name="<feature_name>")`
-├── service.py        # Business logic & external API calls (keep router thin)
-└── schemas.py        # Optional Pydantic models / DTOs specific to this feature
+├── __init__.py          # Exports `router`
+├── router.py            # REQUIRED: Composition root wiring adapters -> use cases -> handlers
+├── domain/              # Pure Python entities, domain errors, and Protocol ports (zero framework imports)
+├── application/         # Use cases orchestrating domain ports
+├── infrastructure/      # External adapters (APIs, yt-dlp, DB, caches, converters)
+└── presentation/        # Thin Telegram filters, keyboards, and handlers
 ```
 
 ## 2. Minimal `router.py` Template

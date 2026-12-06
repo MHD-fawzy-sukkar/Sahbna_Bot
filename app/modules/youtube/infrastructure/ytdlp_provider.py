@@ -1,0 +1,260 @@
+"""High-speed, low-RAM yt-dlp infrastructure adapter implementing AudioProviderPort."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shutil
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import yt_dlp
+from yt_dlp.utils import DownloadError
+
+from app.modules.youtube.domain.entities import (
+    MAX_TELEGRAM_AUDIO_BYTES,
+    AudioAsset,
+    DownloadMetrics,
+    YouTubeTrack,
+    is_valid_video_id,
+)
+from app.modules.youtube.domain.errors import (
+    BotBlockedError,
+    DownloadFailedError,
+    FileTooLargeError,
+    VideoUnavailableError,
+)
+from app.modules.youtube.infrastructure.cookies import CookieResolver
+from app.modules.youtube.infrastructure.ffmpeg import FfmpegAudioConverter
+
+logger = logging.getLogger(__name__)
+
+# Single-file HTTPS audio format selector:
+# - Songs up to ~50 min -> native 128kbps m4a (itag 140), zero ffmpeg transcode.
+# - Long tracks (1h-2h+) -> automatic 48kbps m4a (itag 139), still <49MB and zero transcode.
+# - Strictly prefers protocol=https to avoid slow multi-segment HLS (m3u8) downloads.
+_AUDIO_FORMAT_SELECTOR = (
+    "bestaudio[protocol=https][ext=m4a][filesize<49M]/"
+    "bestaudio[protocol=https][ext=m4a][filesize_approx<49M]/"
+    "bestaudio[protocol=https][filesize<49M]/"
+    "bestaudio[protocol=https][filesize_approx<49M]/"
+    "bestaudio[ext=m4a][filesize<49M]/"
+    "worstaudio[protocol=https]/"
+    "worstaudio/best"
+)
+
+_HTTP_CHUNK_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB chunks reduce YouTube HTTPS throttling
+_MAX_CONCURRENT_DOWNLOADS = 1  # Serialized for 512 MB RAM container safety (prevents OOM kills)
+
+
+def _is_bot_detection_error(message: str) -> bool:
+    lowered = message.lower()
+    return (
+        "sign in to confirm" in lowered
+        or "not a bot" in lowered
+        or "confirm you’re not a bot" in lowered
+        or "confirm you're not a bot" in lowered
+    )
+
+
+class YtDlpAudioProvider:
+    """Implements `AudioProviderPort` using single-pass yt-dlp + native HTTPS m4a extraction."""
+
+    def __init__(
+        self,
+        cookie_resolver: CookieResolver | None = None,
+        converter: FfmpegAudioConverter | None = None,
+        max_file_bytes: int = MAX_TELEGRAM_AUDIO_BYTES,
+        max_concurrent_downloads: int = _MAX_CONCURRENT_DOWNLOADS,
+    ) -> None:
+        self._cookie_resolver = cookie_resolver or CookieResolver()
+        self._converter = converter or FfmpegAudioConverter()
+        self._max_file_bytes = max_file_bytes
+        self._semaphore = asyncio.Semaphore(max_concurrent_downloads)
+
+    @staticmethod
+    def _create_temp_dir() -> Path:
+        posix_tmp = Path("/tmp")
+        base_dir = (
+            posix_tmp
+            if posix_tmp.is_dir() and os.access(posix_tmp, os.W_OK)
+            else Path(tempfile.gettempdir())
+        )
+        temp_dir = base_dir / f"sahbna_yt_{uuid.uuid4().hex}"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        return temp_dir
+
+    def cleanup(self, temp_dir: Path | None) -> None:
+        """Idempotently remove a temporary download directory."""
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    @staticmethod
+    def _build_base_opts(writable_cookies_file: Path | None = None) -> dict[str, Any]:
+        opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "noplaylist": True,
+            "cachedir": False,
+            "socket_timeout": 15,
+            "retries": 2,
+            "source_address": "0.0.0.0",  # Force IPv4 to avoid flagged cloud IPv6 ranges
+            "extractor_args": {
+                "youtube": {
+                    # Skip HLS manifests & translated subtitles: faster probe, guarantees HTTPS streams
+                    "skip": ["hls", "translated_subs"],
+                }
+            },
+        }
+        if writable_cookies_file is not None:
+            opts["cookiefile"] = str(writable_cookies_file)
+        return opts
+
+    async def search(self, query: str, limit: int = 3) -> list[YouTubeTrack]:
+        """Run fast flat metadata search (`ytsearchN`) off the event loop."""
+        return await asyncio.to_thread(self._search_sync, query, limit)
+
+    def _search_sync(self, query: str, limit: int) -> list[YouTubeTrack]:
+        temp_dir = self._create_temp_dir()
+        try:
+            staged_cookies = self._cookie_resolver.stage_writable_copy(temp_dir)
+            opts = self._build_base_opts(staged_cookies)
+            opts.update({"extract_flat": True, "skip_download": True})
+
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+
+            entries = (info or {}).get("entries") or []
+            tracks: list[YouTubeTrack] = []
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                video_id = str(entry.get("id") or "").strip()
+                if not is_valid_video_id(video_id):
+                    continue
+                title = str(entry.get("title") or "Untitled").strip()
+                raw_duration = entry.get("duration")
+                duration = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
+                uploader = entry.get("uploader") or entry.get("channel")
+                tracks.append(
+                    YouTubeTrack(
+                        video_id=video_id,
+                        title=title,
+                        duration_seconds=duration,
+                        uploader=str(uploader).strip() if uploader else None,
+                    )
+                )
+                if len(tracks) >= limit:
+                    break
+            return tracks
+        except DownloadError as exc:
+            logger.warning("YouTube search failed", extra={"query": query, "error": str(exc)})
+            raise DownloadFailedError("YouTube search failed.") from exc
+        finally:
+            self.cleanup(temp_dir)
+
+    async def download_audio(self, video_id: str) -> AudioAsset:
+        """Download audio serialized via semaphore to keep peak container RAM safely under 512 MB."""
+        if not is_valid_video_id(video_id):
+            raise VideoUnavailableError("Invalid YouTube video ID.")
+
+        async with self._semaphore:
+            return await asyncio.to_thread(self._download_audio_sync, video_id)
+
+    def _download_audio_sync(self, video_id: str) -> AudioAsset:
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        temp_dir = self._create_temp_dir()
+        try:
+            staged_cookies = self._cookie_resolver.stage_writable_copy(
+                temp_dir, log_diagnostics=True
+            )
+            dl_opts = self._build_base_opts(staged_cookies)
+            dl_opts.update(
+                {
+                    "format": _AUDIO_FORMAT_SELECTOR,
+                    "outtmpl": str(temp_dir / f"{video_id}.%(ext)s"),
+                    "http_chunk_size": _HTTP_CHUNK_SIZE_BYTES,
+                    "concurrent_fragment_downloads": 1,
+                }
+            )
+
+            t_probe_start = time.perf_counter()
+            with yt_dlp.YoutubeDL(dl_opts) as ydl:
+                meta = ydl.extract_info(url, download=False)
+                t_probe_end = time.perf_counter()
+
+                if not isinstance(meta, dict):
+                    raise VideoUnavailableError("Could not read video metadata.")
+                if meta.get("is_live"):
+                    raise VideoUnavailableError("Live streams cannot be downloaded.")
+
+                estimated_size = meta.get("filesize") or meta.get("filesize_approx")
+                if isinstance(estimated_size, (int, float)) and estimated_size > self._max_file_bytes:
+                    raise FileTooLargeError("Selected audio stream exceeds Telegram 50 MB limit.")
+
+                dl_info = ydl.process_ie_result(meta, download=True) or meta
+                t_dl_end = time.perf_counter()
+
+            audio_path = self._converter.ensure_telegram_audio(temp_dir, video_id)
+            size_bytes = audio_path.stat().st_size
+            if size_bytes > self._max_file_bytes:
+                raise FileTooLargeError("Audio file exceeds Telegram 50 MB limit.")
+
+            metrics = DownloadMetrics(
+                probe_ms=int((t_probe_end - t_probe_start) * 1000),
+                download_ms=int((t_dl_end - t_probe_end) * 1000),
+                format_id=str(meta.get("format_id") or "unknown"),
+                extension=audio_path.suffix.lstrip("."),
+                protocol=str(meta.get("protocol") or "unknown"),
+                size_bytes=size_bytes,
+            )
+            logger.info(
+                "YouTube audio downloaded",
+                extra={
+                    "video_id": video_id,
+                    "probe_ms": metrics.probe_ms,
+                    "download_ms": metrics.download_ms,
+                    "format_id": metrics.format_id,
+                    "ext": metrics.extension,
+                    "protocol": metrics.protocol,
+                    "size_mb": round(size_bytes / (1024 * 1024), 2),
+                },
+            )
+
+            raw_duration = dl_info.get("duration") or meta.get("duration")
+            duration_seconds = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
+            title = str(dl_info.get("track") or dl_info.get("title") or video_id).strip()
+            performer = str(
+                dl_info.get("artist")
+                or dl_info.get("creator")
+                or dl_info.get("uploader")
+                or dl_info.get("channel")
+                or "YouTube"
+            ).strip()
+
+            return AudioAsset(
+                file_path=audio_path,
+                temp_dir=temp_dir,
+                title=title,
+                performer=performer,
+                duration_seconds=duration_seconds,
+                metrics=metrics,
+            )
+        except (FileTooLargeError, VideoUnavailableError, BotBlockedError, DownloadFailedError):
+            self.cleanup(temp_dir)
+            raise
+        except DownloadError as exc:
+            self.cleanup(temp_dir)
+            err_msg = str(exc)
+            logger.warning("yt-dlp download failed", extra={"video_id": video_id, "error": err_msg})
+            if _is_bot_detection_error(err_msg):
+                raise BotBlockedError("YouTube blocked this server IP; valid cookies.txt required.") from exc
+            raise DownloadFailedError("Failed to download audio from YouTube.") from exc
+        except Exception:
+            self.cleanup(temp_dir)
+            raise
