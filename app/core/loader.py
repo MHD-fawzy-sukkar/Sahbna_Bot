@@ -8,6 +8,7 @@ import pkgutil
 from types import ModuleType
 
 from aiogram import Dispatcher, Router
+from aiogram.types import BotCommand
 
 logger = logging.getLogger(__name__)
 
@@ -63,3 +64,37 @@ def discover_and_register_modules(
         )
 
     return loaded_modules
+
+
+def collect_module_commands(modules_package: str = "app.modules") -> list[BotCommand]:
+    """Collect optional `COMMANDS: list[BotCommand]` declared by each feature module."""
+    package: ModuleType = importlib.import_module(modules_package)
+    package_path = getattr(package, "__path__", None)
+    if package_path is None:
+        return []
+
+    commands: list[BotCommand] = []
+    seen: set[str] = set()
+    subpackages = sorted(
+        (info.name for info in pkgutil.iter_modules(package_path) if info.ispkg)
+    )
+
+    for feature_name in subpackages:
+        router_module_path = f"{modules_package}.{feature_name}.router"
+        try:
+            router_module = importlib.import_module(router_module_path)
+        except ModuleNotFoundError as exc:
+            if exc.name == router_module_path:
+                continue
+            raise
+
+        raw_commands = getattr(router_module, "COMMANDS", None)
+        if not isinstance(raw_commands, list):
+            continue
+
+        for cmd in raw_commands:
+            if isinstance(cmd, BotCommand) and cmd.command not in seen:
+                commands.append(cmd)
+                seen.add(cmd.command)
+
+    return commands

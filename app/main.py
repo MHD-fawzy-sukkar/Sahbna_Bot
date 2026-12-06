@@ -13,11 +13,17 @@ from typing import Any
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeDefault,
+)
 from pydantic import ValidationError
 
 from app.core.config import Settings, load_settings
 from app.core.health import HealthServer
-from app.core.loader import discover_and_register_modules
+from app.core.loader import collect_module_commands, discover_and_register_modules
 from app.core.logger import setup_logging
 from app.middlewares.error_handler import ErrorHandlerMiddleware
 
@@ -80,9 +86,35 @@ def _install_signal_handlers(
             signal.signal(sig, _win_handler)
 
 
+async def _register_bot_commands(bot: Bot, commands: list[BotCommand]) -> None:
+    """Publish slash commands to Telegram so the '/' autocomplete menu appears everywhere."""
+    if not commands:
+        return
+    scopes = (
+        BotCommandScopeDefault(),
+        BotCommandScopeAllPrivateChats(),
+        BotCommandScopeAllGroupChats(),
+    )
+    for scope in scopes:
+        try:
+            await bot.set_my_commands(commands=commands, scope=scope)
+        except Exception:
+            logger.warning(
+                "Failed to register bot commands for scope",
+                extra={"scope": type(scope).__name__},
+                exc_info=True,
+            )
+    logger.info(
+        "Registered Telegram slash command menu",
+        extra={"commands": [c.command for c in commands]},
+    )
+
+
 async def _run_polling(dp: Dispatcher, bot: Bot, stop_event: asyncio.Event) -> None:
     """Run aiogram polling and signal the sibling health server to stop on exit."""
     try:
+        commands = collect_module_commands()
+        await _register_bot_commands(bot, commands)
         logger.info("Starting Telegram bot polling")
         await dp.start_polling(
             bot,

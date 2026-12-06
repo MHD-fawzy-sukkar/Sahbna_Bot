@@ -16,6 +16,7 @@ from yt_dlp.utils import DownloadError
 
 from app.modules.youtube.schemas import (
     MAX_AUDIO_DURATION_SECONDS,
+    BotBlockedError,
     DownloadedAudio,
     DownloadFailedError,
     VideoTooLongError,
@@ -28,6 +29,17 @@ logger = logging.getLogger(__name__)
 
 _MAX_TELEGRAM_AUDIO_BYTES = 50 * 1024 * 1024  # Telegram Bot API 50 MB limit
 _MAX_CONCURRENT_DOWNLOADS = 2  # Protects 512 MB RAM containers from OOM
+_DEFAULT_RENDER_COOKIES_PATH = Path("/etc/secrets/cookies.txt")
+
+
+def _is_bot_detection_error(message: str) -> bool:
+    lowered = message.lower()
+    return (
+        "sign in to confirm" in lowered
+        or "not a bot" in lowered
+        or "confirm you’re not a bot" in lowered
+        or "confirm you're not a bot" in lowered
+    )
 
 
 class YouTubeAudioService:
@@ -44,14 +56,20 @@ class YouTubeAudioService:
         self._download_semaphore = asyncio.Semaphore(max_concurrent_downloads)
 
     def _resolve_cookies_path(self) -> Path | None:
-        """Return an existing cookies file path if configured via constructor or env."""
+        """Return an existing cookies file path from config, env, or Render's default secret path."""
         raw_path = self._cookies_path or os.getenv("YT_COOKIES_PATH")
-        if not raw_path:
+        if raw_path:
+            candidate = Path(raw_path).expanduser()
+            if candidate.is_file():
+                return candidate
+            logger.warning(
+                "YT_COOKIES_PATH configured but file not found",
+                extra={"path": str(candidate)},
+            )
             return None
-        candidate = Path(raw_path).expanduser()
-        if candidate.is_file():
-            return candidate
-        logger.debug("YT_COOKIES_PATH configured but file not found", extra={"path": str(candidate)})
+
+        if _DEFAULT_RENDER_COOKIES_PATH.is_file():
+            return _DEFAULT_RENDER_COOKIES_PATH
         return None
 
     @staticmethod
@@ -237,12 +255,15 @@ class YouTubeAudioService:
                 performer=performer,
                 duration_seconds=resolved_duration,
             )
-        except (VideoTooLongError, VideoUnavailableError, DownloadFailedError):
+        except (VideoTooLongError, VideoUnavailableError, BotBlockedError, DownloadFailedError):
             self.cleanup(temp_dir)
             raise
         except DownloadError as exc:
             self.cleanup(temp_dir)
-            logger.warning("yt-dlp download failed", extra={"video_id": video_id, "error": str(exc)})
+            err_msg = str(exc)
+            logger.warning("yt-dlp download failed", extra={"video_id": video_id, "error": err_msg})
+            if _is_bot_detection_error(err_msg):
+                raise BotBlockedError("YouTube blocked this server IP; valid cookies.txt required.") from exc
             raise DownloadFailedError("Failed to download audio from YouTube.") from exc
         except Exception:
             self.cleanup(temp_dir)

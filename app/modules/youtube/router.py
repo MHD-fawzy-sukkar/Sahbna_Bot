@@ -18,6 +18,7 @@ from aiogram.types import (
 
 from app.core.config import Settings
 from app.modules.youtube.schemas import (
+    BotBlockedError,
     DownloadedAudio,
     VideoTooLongError,
     VideoUnavailableError,
@@ -32,6 +33,7 @@ from app.modules.youtube.service import YouTubeAudioService
 logger = logging.getLogger(__name__)
 router = Router(name="youtube")
 
+_TRIGGER_WORD = "يوت"
 _TRIGGER_PREFIX = "يوت "
 _CALLBACK_DOWNLOAD_PREFIX = "yt_dl:"
 _CALLBACK_CANCEL_PREFIX = "yt_cancel:"
@@ -47,6 +49,13 @@ def _get_service(settings: Settings | None) -> YouTubeAudioService:
         service = YouTubeAudioService(cookies_path=cookies_path)
         _service_cache[cookies_path] = service
     return service
+
+
+def is_bare_youtube_trigger(text: str | None) -> bool:
+    """Return True if the message is only the bare word 'يوت' without a search query."""
+    if not text:
+        return False
+    return text.strip().casefold() == _TRIGGER_WORD
 
 
 def extract_youtube_query(text: str | None) -> str | None:
@@ -80,6 +89,12 @@ def build_results_keyboard(
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(F.text.func(is_bare_youtube_trigger))
+async def handle_bare_youtube_trigger(message: Message) -> None:
+    """Prompt the user playfully when they send only 'يوت' without a query."""
+    await message.reply("يوت شو !")
 
 
 @router.message(F.text.func(lambda text: extract_youtube_query(text) is not None))
@@ -197,6 +212,11 @@ async def handle_youtube_download(
         with contextlib.suppress(TelegramBadRequest):
             await status_msg.edit_text(
                 "عذراً، هذا المقطع غير متاح للتحميل (قد يكون بثاً مباشراً أو خاصاً) ❌."
+            )
+    except BotBlockedError:
+        with contextlib.suppress(TelegramBadRequest):
+            await status_msg.edit_text(
+                "يوتيوب طلب تأكيد (حظر سيرفر) 🔒 — يرجى إضافة أو تحديث ملف cookies.txt على Render."
             )
     except YouTubeError:
         with contextlib.suppress(TelegramBadRequest):

@@ -11,14 +11,18 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from aiogram.types import CallbackQuery, Message, User
 
 from app.core.config import Settings
+from app.core.loader import collect_module_commands
 from app.modules.youtube.router import (
     build_results_keyboard,
     extract_youtube_query,
+    handle_bare_youtube_trigger,
     handle_youtube_cancel,
     handle_youtube_download,
     handle_youtube_search,
+    is_bare_youtube_trigger,
 )
 from app.modules.youtube.schemas import (
+    BotBlockedError,
     DownloadedAudio,
     VideoTooLongError,
     VideoUnavailableError,
@@ -38,6 +42,18 @@ class TestYouTubeHelpers(unittest.TestCase):
         self.assertIsNone(extract_youtube_query("يوت"))
         self.assertIsNone(extract_youtube_query("مرحبا يوت اغنية"))
         self.assertIsNone(extract_youtube_query(None))
+
+    def test_bare_youtube_trigger(self) -> None:
+        self.assertTrue(is_bare_youtube_trigger("يوت"))
+        self.assertTrue(is_bare_youtube_trigger("  يوت   "))
+        self.assertFalse(is_bare_youtube_trigger("يوت انت عمري"))
+        self.assertFalse(is_bare_youtube_trigger("مرحبا"))
+        self.assertFalse(is_bare_youtube_trigger(None))
+
+    def test_collect_module_commands_includes_system_commands(self) -> None:
+        commands = collect_module_commands()
+        names = [c.command for c in commands]
+        self.assertEqual(names, ["start", "ping", "help"])
 
     def test_format_duration_and_truncate_title(self) -> None:
         self.assertEqual(format_duration(625), "10:25")
@@ -193,6 +209,14 @@ class TestYouTubeService(unittest.IsolatedAsyncioTestCase):
 
 
 class TestYouTubeRouter(unittest.IsolatedAsyncioTestCase):
+    async def test_bare_trigger_handler_replies_prompt(self) -> None:
+        msg = MagicMock(spec=Message)
+        msg.text = "يوت"
+        msg.reply = AsyncMock()
+
+        await handle_bare_youtube_trigger(msg)
+        msg.reply.assert_awaited_once_with("يوت شو !")
+
     async def test_search_handler_displays_inline_keyboard(self) -> None:
         settings = Settings(_env_file=None, bot_token="123456:ABC-DEF")  # type: ignore[call-arg]
 

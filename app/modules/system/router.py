@@ -7,12 +7,18 @@ import time
 
 from aiogram import Router
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message
+from aiogram.types import BotCommand, Message
 
 from app.core.config import Settings
 
 router = Router(name="system")
 _MODULE_LOADED_AT = time.monotonic()
+
+COMMANDS: list[BotCommand] = [
+    BotCommand(command="start", description="بدء استخدام البوت"),
+    BotCommand(command="ping", description="فحص حالة البوت ومدة التشغيل"),
+    BotCommand(command="help", description="عرض الأوامر وطريقة الاستخدام"),
+]
 
 
 def format_uptime(seconds: float) -> str:
@@ -60,4 +66,17 @@ async def handle_ping(
         f"• <b>Status:</b> Operational\n"
         f"• <b>Uptime:</b> <code>{format_uptime(uptime_seconds)}</code>\n"
         f"• <b>Environment:</b> <code>{html.escape(env_label)}</code>"
+    )
+
+
+@router.message(Command("help"))
+async def handle_help(message: Message) -> None:
+    """Display available bot commands and usage hints."""
+    await message.answer(
+        "<b>الأوامر المتاحة:</b>\n"
+        "• /start — بدء استخدام البوت\n"
+        "• /ping — فحص حالة البوت ومدة التشغيل\n"
+        "• /help — عرض هذه القائمة\n\n"
+        "<b>الميزات:</b>\n"
+        "• اكتب <code>يوت اسم الأغنية</code> للبحث وتحميل الصوت من يوتيوب 🎵"
     )

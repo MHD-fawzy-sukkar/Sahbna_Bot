@@ -29,6 +29,10 @@ class VideoUnavailableError(YouTubeError):
     """Raised when a video is live, private, unavailable, or invalid."""
 
 
+class BotBlockedError(YouTubeError):
+    """Raised when YouTube blocks the cloud server IP and requires cookies."""
+
+
 class DownloadFailedError(YouTubeError):
     """Raised when yt-dlp / ffmpeg fails to download or convert the audio."""
 

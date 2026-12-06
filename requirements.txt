@@ -8,5 +8,5 @@ aiohttp>=3.10.0,<4.0.0
 pydantic>=2.9.0,<3.0.0
 pydantic-settings>=2.6.0,<3.0.0
 
-# YouTube Audio Extraction
-yt-dlp>=2025.1.0
+# YouTube Audio Extraction (with default EJS challenge solver scripts)
+yt-dlp[default]>=2025.1.0

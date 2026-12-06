@@ -43,8 +43,8 @@
 
 | Module | Path | Status | Commands / Features |
 | --- | --- | --- | --- |
-| `system` | `app/modules/system/` | Implemented | `/start`, `/ping` |
-| `youtube` | `app/modules/youtube/` | Implemented | `"يوت <query>"` (top-3 inline search + 128kbps MP3 download, 15m cap) |
+| `system` | `app/modules/system/` | Implemented | `/start`, `/ping`, `/help` (auto-registered in Telegram `/` menu) |
+| `youtube` | `app/modules/youtube/` | Implemented | `"يوت"` -> `"يوت شو !"`; `"يوت <query>"` (top-3 inline search + 128kbps MP3 via `yt-dlp[default]` + `deno` + `ffmpeg`, 15m cap) |
 | `ai` | `app/modules/ai/` | Planned | — |
 | `scheduler` | `app/modules/scheduler/` | Planned | — |
 
