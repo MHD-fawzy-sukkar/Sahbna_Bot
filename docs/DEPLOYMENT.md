@@ -22,9 +22,18 @@
 
 ---
 
-## 2. Production Deployment — Render (Active)
+## 2. Production Deployment
 
-Sahbna Bot is currently deployed on **Render** (Free Docker Web Service):
+### YouTube cookies on Railway
+
+Open the `Sahbna_Bot` service under `production`, go to **Variables**, and add
+`YT_COOKIES_TXT` with the full, multiline contents of the Netscape `cookies.txt`
+file. Seal the variable, then deploy the change. The bot stages the secret in a
+private temporary file. An explicit `YT_COOKIES_PATH` takes precedence.
+
+### Render deployment reference
+
+The suspended Render service used the following configuration:
 - **Live URL:** `https://sahbna-bot.onrender.com`
 - **Health Endpoint:** `https://sahbna-bot.onrender.com/health` (`200 OK` JSON)
 - **Auto-Deploy:** Connected directly to `MHD-fawzy-sukkar/Sahbna_Bot` (`main` branch). Every `git push origin main` automatically rebuilds the `Dockerfile` and redeploys.

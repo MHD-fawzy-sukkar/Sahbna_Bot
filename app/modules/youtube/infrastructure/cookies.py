@@ -62,7 +62,7 @@ def inspect_cookies_file(path: Path) -> dict[str, Any]:
 
 
 class CookieResolver:
-    """Locates a readable cookies.txt file and stages a writable copy inside a request temp dir."""
+    """Stage a file or multiline secret as a private, writable Netscape cookie file."""
 
     def __init__(self, explicit_path: str | None = None) -> None:
         self._explicit_path = explicit_path
@@ -90,7 +90,21 @@ class CookieResolver:
         return None
 
     def stage_writable_copy(self, temp_dir: Path, *, log_diagnostics: bool = False) -> Path | None:
-        """Copy cookies.txt into `temp_dir` so read-only secret mounts never fail on exit."""
+        """Create a writable cookie file that is cleaned up with the request."""
+        staged = temp_dir / "cookies.txt"
+        secret = os.getenv("YT_COOKIES_TXT")
+        if secret and not (self._explicit_path or os.getenv("YT_COOKIES_PATH")):
+            header = secret.partition("\n")[0].strip().lstrip("\ufeff")
+            if header not in {"# Netscape HTTP Cookie File", "# HTTP Cookie File"}:
+                logger.warning("YT_COOKIES_TXT does not start with a Netscape cookie header")
+                return None
+            fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as file:
+                file.write(secret.lstrip("\ufeff"))
+            if log_diagnostics:
+                logger.info("Staged YouTube cookies from YT_COOKIES_TXT")
+            return staged
+
         source = self.resolve()
         if source is None:
             if log_diagnostics:
@@ -100,6 +114,5 @@ class CookieResolver:
         if log_diagnostics:
             logger.info("Loaded YouTube cookies file", extra=inspect_cookies_file(source))
 
-        staged = temp_dir / "cookies.txt"
         shutil.copyfile(source, staged)
         return staged

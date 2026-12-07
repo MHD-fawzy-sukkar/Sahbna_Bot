@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import tempfile
 import threading
 import unittest
@@ -281,6 +282,22 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(diag["looks_like_json"])
             self.assertTrue(diag["has_youtube_domain"])
             self.assertTrue(diag["has_youtube_auth_cookies"])
+
+    def test_cookie_resolver_stages_multiline_railway_secret(self) -> None:
+        contents = "\ufeff# Netscape HTTP Cookie File\r\n.youtube.com\tTRUE\t/\tTRUE\t0\tPREF\ttest\r\n"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, {"YT_COOKIES_PATH": "", "YT_COOKIES_TXT": contents}
+        ):
+            staged = CookieResolver().stage_writable_copy(Path(tmp))
+            self.assertEqual(staged, Path(tmp) / "cookies.txt")
+            self.assertEqual(staged.read_bytes(), contents.lstrip("\ufeff").encode("utf-8"))
+
+    def test_cookie_resolver_does_not_stage_json_cookie_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, {"YT_COOKIES_PATH": "", "YT_COOKIES_TXT": "[]"}
+        ), self.assertLogs("app.modules.youtube.infrastructure.cookies", level="WARNING"):
+            self.assertIsNone(CookieResolver().stage_writable_copy(Path(tmp)))
+            self.assertFalse((Path(tmp) / "cookies.txt").exists())
 
     async def test_provider_search_skips_hls_and_stages_cookies(self) -> None:
         captured_opts: list[dict[str, Any]] = []

@@ -307,7 +307,7 @@ class YouTubeHandlers:
         except BotBlockedError:
             with contextlib.suppress(TelegramBadRequest):
                 await status_msg.edit_text(
-                    "يوتيوب طلب تأكيد (حظر سيرفر) 🔒 — يرجى إضافة أو تحديث ملف cookies.txt على Render."
+                    "يوتيوب طلب تأكيد من السيرفر 🔒 — يحتاج مسؤول البوت لإضافة أو تحديث ملف cookies.txt."
                 )
         except YouTubeError:
             with contextlib.suppress(TelegramBadRequest):
