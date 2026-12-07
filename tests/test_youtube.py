@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from aiogram.types import CallbackQuery, Message, User
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import SendAudio
+from aiogram.types import CallbackQuery, FSInputFile, Message, User
 from yt_dlp.utils import DownloadError
 
 from app.core.loader import collect_module_commands
@@ -20,6 +22,7 @@ from app.modules.youtube.application.use_cases import (
 )
 from app.modules.youtube.domain.entities import (
     AudioAsset,
+    RemoteAudio,
     YouTubeTrack,
     format_duration,
     is_valid_video_id,
@@ -31,6 +34,7 @@ from app.modules.youtube.domain.errors import (
     VideoUnavailableError,
 )
 from app.modules.youtube.infrastructure.cache import InMemoryFileIdCache
+from app.modules.youtube.infrastructure.archive_provider import ArchiveFirstAudioProvider
 from app.modules.youtube.infrastructure.cookies import CookieResolver, inspect_cookies_file
 from app.modules.youtube.infrastructure.ffmpeg import FfmpegAudioConverter
 from app.modules.youtube.infrastructure.ytdlp_provider import YtDlpAudioProvider
@@ -125,6 +129,47 @@ class TestDomainAndPresentationHelpers(unittest.TestCase):
 
 
 class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
+    async def test_archive_search_resolves_arabic_and_falls_back_to_youtube(self) -> None:
+        youtube = MagicMock(search=AsyncMock(return_value=[]))
+        provider = ArchiveFirstAudioProvider(youtube)
+        archive_results = await provider.search("رَمْل المَايَة")
+        youtube.search.assert_not_awaited()
+        self.assertTrue(archive_results)
+        self.assertTrue(all(track.source == "archive" for track in archive_results))
+        self.assertTrue(archive_results[0].url.startswith("https://archive.org/details/"))
+
+        payload = parse_download_callback(
+            build_results_keyboard(archive_results, requester_id=42).inline_keyboard[0][0].callback_data
+        )
+        self.assertIsNotNone(payload)
+        assert payload is not None
+        self.assertEqual(payload.video_id, archive_results[0].video_id)
+        self.assertEqual(payload.requester_id, 42)
+
+        await provider.search("عنوان غير موجود بالفهرس")
+        await provider.search("يوتيوب رمل الماية")
+        self.assertEqual(
+            [call.args for call in youtube.search.await_args_list],
+            [("عنوان غير موجود بالفهرس", 3), ("رمل الماية", 3)],
+        )
+
+    async def test_classic_titles_match_the_specific_recordings(self) -> None:
+        youtube = MagicMock(search=AsyncMock(return_value=[]))
+        provider = ArchiveFirstAudioProvider(youtube)
+        long_version = (await provider.search("انت عمري ام كلثوم ساعة"))[0]
+        self.assertEqual((long_version.uploader, long_version.duration_seconds), ("أم كلثوم", 3630))
+        self.assertIn("المغرب 1968", long_version.title)
+        short_version = (await provider.search("الهوى سلطان جورج وسوف"))[0]
+        self.assertEqual((short_version.uploader, short_version.duration_seconds), ("جورج وسوف", 412))
+        self.assertEqual(short_version.title, "الهوى سلطان")
+        remote = provider.get_remote_audio(short_version.video_id)
+        self.assertIsNotNone(remote)
+        assert remote is not None
+        self.assertTrue(remote.url.endswith("/06.El.Hawa.Sultan.mp3"))
+        fairuz = (await provider.search("سالوني الناس فيروز"))[0]
+        self.assertEqual((fairuz.uploader, fairuz.duration_seconds), ("فيروز", 210))
+        youtube.search.assert_not_awaited()
+
     def test_mp4_audio_is_remuxed_without_encoding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -399,6 +444,73 @@ class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
         self.mock_provider.search.assert_not_awaited()
         self.mock_provider.download_audio.assert_not_awaited()
         status_msg.answer_audio.assert_awaited_once_with(audio="CACHED_ID")
+
+    async def test_archive_attribution_is_kept_on_cached_delivery(self) -> None:
+        track_id = "ar_0123456789abcdef"
+        caption = "CompMusic — CC BY-NC 4.0\nhttps://zenodo.org/records/1291776"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audio.mp3"
+            self.mock_provider.download_audio.return_value = AudioAsset(
+                path, Path(tmp), "Recording", "Orchestra", 120, caption=caption
+            )
+            sent_msg = MagicMock(spec=Message, audio=MagicMock(file_id="ARCHIVE_ID"))
+            status_msg = MagicMock(
+                spec=Message,
+                answer_audio=AsyncMock(return_value=sent_msg),
+                edit_text=AsyncMock(),
+                delete=AsyncMock(),
+            )
+            callback = MagicMock(
+                spec=CallbackQuery,
+                data=f"yt_dl:{track_id}:42",
+                from_user=MagicMock(spec=User, id=42),
+                message=status_msg,
+                answer=AsyncMock(),
+            )
+
+            await self.handlers.handle_download(callback)
+            self.assertEqual(status_msg.answer_audio.await_args.kwargs["caption"], caption)
+            status_msg.answer_audio.reset_mock()
+            await self.handlers.handle_download(callback)
+
+            self.mock_provider.download_audio.assert_awaited_once_with(track_id)
+            status_msg.answer_audio.assert_awaited_once_with(
+                audio="ARCHIVE_ID", caption=caption, parse_mode=None
+            )
+
+    async def test_archive_url_rejection_uploads_the_same_recording_from_disk(self) -> None:
+        track_id = "ar_0123456789abcdef"
+        remote = RemoteAudio("https://archive.org/download/example/audio.mp3", "Track", "Artist", 120, "Archive")
+        fetch = FetchAudioUseCase(self.mock_provider, self.cache, remote_audio=lambda _: remote)
+        handlers = YouTubeHandlers(SearchTracksUseCase(self.mock_provider), fetch)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audio.mp3"
+            self.mock_provider.download_audio.return_value = AudioAsset(
+                path, Path(tmp), "Track", "Artist", 120, caption=remote.caption
+            )
+            sent_msg = MagicMock(spec=Message, audio=MagicMock(file_id="ARCHIVE_ID"))
+            error = TelegramBadRequest(SendAudio(chat_id=1, audio=remote.url), "failed to get HTTP URL")
+            status_msg = MagicMock(
+                spec=Message,
+                answer_audio=AsyncMock(side_effect=[error, sent_msg]),
+                edit_text=AsyncMock(),
+                delete=AsyncMock(),
+            )
+            callback = MagicMock(
+                spec=CallbackQuery,
+                data=f"yt_dl:{track_id}:42",
+                from_user=MagicMock(spec=User, id=42),
+                message=status_msg,
+                answer=AsyncMock(),
+            )
+
+            await handlers.handle_download(callback)
+
+            self.mock_provider.download_audio.assert_awaited_once_with(track_id)
+            direct, upload = status_msg.answer_audio.await_args_list
+            self.assertEqual(direct.kwargs["audio"], remote.url)
+            self.assertIsInstance(upload.kwargs["audio"], FSInputFile)
+            self.assertEqual(upload.kwargs["caption"], remote.caption)
 
     async def test_cancel_restricts_other_users_and_allows_requester(self) -> None:
         other_cb = MagicMock(spec=CallbackQuery)

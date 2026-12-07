@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
+ARCHIVE_TRACK_ID_PATTERN = re.compile(r"^ar_[a-f0-9]{16}$")
 MAX_TELEGRAM_AUDIO_BYTES = 49_000_000  # Safe margin under Telegram Bot API's 50 MB limit
 
 
@@ -18,10 +19,12 @@ class YouTubeTrack:
     title: str
     duration_seconds: int | None
     uploader: str | None = None
+    source: str = "youtube"
+    source_url: str | None = None
 
     @property
     def url(self) -> str:
-        return f"https://www.youtube.com/watch?v={self.video_id}"
+        return self.source_url or f"https://www.youtube.com/watch?v={self.video_id}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,11 +49,27 @@ class AudioAsset:
     performer: str
     duration_seconds: int | None
     metrics: DownloadMetrics | None = None
+    caption: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteAudio:
+    """Public MP3 that Telegram can retrieve directly."""
+
+    url: str
+    title: str
+    performer: str
+    duration_seconds: int | None
+    caption: str
 
 
 def is_valid_video_id(video_id: str) -> bool:
     """Return True if `video_id` matches YouTube's standard 11-character ID format."""
     return bool(VIDEO_ID_PATTERN.fullmatch(video_id))
+
+
+def is_valid_track_id(track_id: str) -> bool:
+    return is_valid_video_id(track_id) or bool(ARCHIVE_TRACK_ID_PATTERN.fullmatch(track_id))
 
 
 def format_duration(seconds: int | float | None) -> str:

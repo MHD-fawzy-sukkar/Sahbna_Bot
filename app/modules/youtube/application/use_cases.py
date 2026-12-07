@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.modules.youtube.domain.entities import AudioAsset, YouTubeTrack, is_valid_video_id
+from app.modules.youtube.domain.entities import AudioAsset, RemoteAudio, YouTubeTrack, is_valid_track_id
 from app.modules.youtube.domain.errors import VideoUnavailableError
 from app.modules.youtube.domain.ports import AudioProviderPort, FileIdCachePort
 
@@ -46,10 +47,15 @@ class FetchAudioUseCase:
         provider: AudioProviderPort,
         cache: FileIdCachePort,
         timeout_seconds: int = _DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
+        remote_audio: Callable[[str], RemoteAudio | None] | None = None,
     ) -> None:
         self._provider = provider
         self._cache = cache
         self._timeout_seconds = timeout_seconds
+        self._remote_audio = remote_audio
+
+    def get_remote_audio(self, track_id: str) -> RemoteAudio | None:
+        return self._remote_audio(track_id) if self._remote_audio else None
 
     def get_cached_file_id(self, video_id: str) -> str | None:
         return self._cache.get(video_id)
@@ -61,8 +67,8 @@ class FetchAudioUseCase:
         self._cache.invalidate(video_id)
 
     async def download_fresh(self, video_id: str) -> AudioAsset:
-        if not is_valid_video_id(video_id):
-            raise VideoUnavailableError("Invalid YouTube video ID.")
+        if not is_valid_track_id(video_id):
+            raise VideoUnavailableError("Invalid audio track ID.")
         return await asyncio.wait_for(
             self._provider.download_audio(video_id),
             timeout=self._timeout_seconds,

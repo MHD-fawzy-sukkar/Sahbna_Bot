@@ -9,7 +9,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from app.modules.youtube.domain.entities import (
     YouTubeTrack,
     format_duration,
-    is_valid_video_id,
+    is_valid_track_id,
     truncate_title,
 )
 
@@ -30,7 +30,8 @@ def build_results_keyboard(
     """Build up to 3 track selection buttons plus a Cancel button."""
     rows: list[list[InlineKeyboardButton]] = []
     for track in tracks[:3]:
-        label = f"{truncate_title(track.title)} ({format_duration(track.duration_seconds)})"
+        source = " · الأرشيف" if track.source == "archive" else ""
+        label = f"{truncate_title(track.title)} ({format_duration(track.duration_seconds)}){source}"
         callback_data = f"{CALLBACK_DOWNLOAD_PREFIX}{track.video_id}:{requester_id}"
         rows.append([InlineKeyboardButton(text=label, callback_data=callback_data)])
 
@@ -63,7 +64,7 @@ def parse_download_callback(data: str | None) -> DownloadCallbackPayload | None:
     if len(parts) != 2:
         return None
     video_id, raw_requester = parts
-    if not is_valid_video_id(video_id):
+    if not is_valid_track_id(video_id):
         return None
     try:
         requester_id = int(raw_requester)

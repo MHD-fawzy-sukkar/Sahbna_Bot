@@ -39,6 +39,7 @@ from app.modules.youtube.presentation.keyboards import (
 
 logger = logging.getLogger(__name__)
 _VOICE_FILE_ID_PREFIX = "voice:"
+_ARCHIVE_FILE_ID_PREFIX = "archive:"
 
 
 class YouTubeHandlers:
@@ -67,7 +68,7 @@ class YouTubeHandlers:
         await message.reply("يوت شو !")
 
     async def handle_search(self, message: Message) -> None:
-        """Search top 3 YouTube results and render an inline selection keyboard."""
+        """Find up to three tracks and render their inline selection buttons."""
         query = extract_youtube_query(message.text)
         if not query:
             return
@@ -158,6 +159,9 @@ class YouTubeHandlers:
                     await status_msg.answer_voice(
                         voice=cached_file_id.removeprefix(_VOICE_FILE_ID_PREFIX)
                     )
+                elif cached_file_id.startswith(_ARCHIVE_FILE_ID_PREFIX):
+                    audio_id, _, caption = cached_file_id.removeprefix(_ARCHIVE_FILE_ID_PREFIX).partition(":")
+                    await status_msg.answer_audio(audio=audio_id, caption=caption, parse_mode=None)
                 else:
                     await status_msg.answer_audio(audio=cached_file_id)
                 self._log_delivery(video_id, started, cached=True)
@@ -182,6 +186,31 @@ class YouTubeHandlers:
 
         asset: AudioAsset | None = None
         try:
+            remote = self._fetch.get_remote_audio(video_id)
+            if remote is not None:
+                upload_started = time.perf_counter()
+                try:
+                    sent = await status_msg.answer_audio(
+                        audio=remote.url,
+                        title=remote.title,
+                        performer=remote.performer,
+                        duration=remote.duration_seconds,
+                        caption=remote.caption,
+                        parse_mode=None,
+                    )
+                except TelegramBadRequest:
+                    # Telegram can reject a source URL or redirect. Use the same
+                    # recording via the bot's regular multipart upload.
+                    logger.info("Telegram declined archive URL", extra={"track_id": video_id})
+                except TelegramAPIError as exc:
+                    await self._show_delivery_error(status_msg, video_id, exc)
+                    return
+                else:
+                    await self._finish_delivery(
+                        status_msg, video_id, started, upload_started, sent, remote.caption
+                    )
+                    return
+
             asset = await self._fetch.download_fresh(video_id)
 
             with contextlib.suppress(TelegramBadRequest):
@@ -197,28 +226,22 @@ class YouTubeHandlers:
                         parse_mode=None,
                     )
                 else:
+                    caption_options = (
+                        {"caption": asset.caption, "parse_mode": None} if asset.caption else {}
+                    )
                     sent = await status_msg.answer_audio(
                         audio=FSInputFile(asset.file_path),
                         title=asset.title,
                         performer=asset.performer,
                         duration=asset.duration_seconds,
+                        **caption_options,
                     )
             except TelegramAPIError as exc:
                 await self._show_delivery_error(status_msg, video_id, exc)
                 return
-            self._log_delivery(
-                video_id, started, cached=False,
-                upload_ms=int((time.perf_counter() - t_upload_start) * 1000),
+            await self._finish_delivery(
+                status_msg, video_id, started, t_upload_start, sent, asset.caption
             )
-
-            if isinstance(sent, Message):
-                if sent.audio is not None:
-                    self._fetch.remember_file_id(video_id, sent.audio.file_id)
-                elif sent.voice is not None:
-                    self._fetch.remember_file_id(video_id, f"{_VOICE_FILE_ID_PREFIX}{sent.voice.file_id}")
-
-            with contextlib.suppress(TelegramBadRequest):
-                await status_msg.delete()
         except TimeoutError:
             logger.warning("YouTube download timed out", extra={"video_id": video_id})
             with contextlib.suppress(TelegramBadRequest):
@@ -231,7 +254,7 @@ class YouTubeHandlers:
         except VideoUnavailableError:
             with contextlib.suppress(TelegramBadRequest):
                 await status_msg.edit_text(
-                    "عذراً، هذا المقطع غير متاح للتحميل (قد يكون بثاً مباشراً أو خاصاً) ❌."
+                    "عذراً، هذا التسجيل غير متاح للتحميل ❌."
                 )
         except BotBlockedError:
             with contextlib.suppress(TelegramBadRequest):
@@ -240,10 +263,29 @@ class YouTubeHandlers:
                 )
         except YouTubeError:
             with contextlib.suppress(TelegramBadRequest):
-                await status_msg.edit_text("تعذّر تحميل الصوت من يوتيوب حالياً، حاول لاحقاً ❌.")
+                await status_msg.edit_text("تعذّر تحميل التسجيل حالياً، حاول لاحقاً ❌.")
         finally:
             if asset is not None:
                 self._fetch.cleanup_asset(asset.temp_dir)
+
+    async def _finish_delivery(
+        self, status_msg: Message, track_id: str, started: float, upload_started: float,
+        sent: Message, caption: str | None,
+    ) -> None:
+        self._log_delivery(
+            track_id, started, cached=False,
+            upload_ms=int((time.perf_counter() - upload_started) * 1000),
+        )
+        if isinstance(sent, Message):
+            if sent.audio is not None:
+                audio_id = sent.audio.file_id
+                if caption:
+                    audio_id = f"{_ARCHIVE_FILE_ID_PREFIX}{audio_id}:{caption}"
+                self._fetch.remember_file_id(track_id, audio_id)
+            elif sent.voice is not None:
+                self._fetch.remember_file_id(track_id, f"{_VOICE_FILE_ID_PREFIX}{sent.voice.file_id}")
+        with contextlib.suppress(TelegramBadRequest):
+            await status_msg.delete()
 
     @staticmethod
     def _log_delivery(
