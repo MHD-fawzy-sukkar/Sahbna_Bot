@@ -208,6 +208,7 @@ class YtDlpAudioProvider:
     ) -> tuple[yt_dlp.YoutubeDL, dict[str, Any], str]:
         fallback_clients = ("tv_downgraded", "default", "web") if staged_cookies else ("default",)
         clients = ("mobile", *fallback_clients) if try_mobile else fallback_clients
+        last_error: DownloadError | None = None
         for index, client in enumerate(clients):
             if cancelled.is_set():
                 raise DownloadFailedError("Download cancelled.")
@@ -234,8 +235,18 @@ class YtDlpAudioProvider:
                 mobile_unavailable = client == "mobile" and "this video is unavailable" in str(exc).lower()
                 if index == len(clients) - 1 or not (_can_retry_extraction(exc) or mobile_unavailable):
                     raise
+                last_error = exc
                 session.close()
                 continue
+            except UnboundLocalError as exc:
+                # yt-dlp 2026.12.6 can leave this variable unset in the explicit web client.
+                if client != "web" or last_error is None or "new_player_ytcfg" not in str(exc):
+                    raise
+                logger.warning(
+                    "YouTube web fallback failed in yt-dlp",
+                    extra={"video_id": video_id, "error_type": type(exc).__name__},
+                )
+                raise last_error from exc
             finally:
                 logger.info(
                     "YouTube extraction attempt",

@@ -442,6 +442,23 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(factory.call_count, 2)
 
+    async def test_web_client_bug_preserves_the_youtube_block_error(self) -> None:
+        resolver = MagicMock(stage_writable_copy=MagicMock(return_value=Path("cookies.txt")))
+        provider = YtDlpAudioProvider(cookie_resolver=resolver)
+        def fake_client(_opts):
+            ydl = MagicMock()
+            ydl.__enter__.return_value = ydl
+            youtube = _opts["extractor_args"]["youtube"]
+            if youtube.get("player_client") == ["web"]:
+                ydl.extract_info.side_effect = UnboundLocalError("local variable 'new_player_ytcfg'")
+            else:
+                ydl.extract_info.side_effect = DownloadError("Sign in to confirm you're not a bot")
+            return ydl
+
+        with patch("app.modules.youtube.infrastructure.ytdlp_provider.yt_dlp.YoutubeDL",
+                   side_effect=fake_client), self.assertRaises(BotBlockedError):
+            await provider.download_audio("Vj35pfKvF08")
+
 
 class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
