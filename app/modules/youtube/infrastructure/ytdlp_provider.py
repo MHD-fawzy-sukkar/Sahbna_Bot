@@ -57,6 +57,7 @@ def _can_retry_extraction(error: DownloadError) -> bool:
             "sign in",
             "login required",
             "private video",
+            "http error 403",
             "http error 429",
         )
     )
@@ -101,7 +102,8 @@ class YtDlpAudioProvider:
             "no_warnings": True,
             "noprogress": True,
             "noplaylist": True,
-            "socket_timeout": 8,
+            "socket_timeout": 15,
+            "concurrent_fragment_downloads": 4,
             "retries": 1,
             "extractor_retries": 1,
             "fragment_retries": 1,
@@ -202,24 +204,25 @@ class YtDlpAudioProvider:
 
     def _extract_audio(
         self, session: ExitStack, url: str, video_id: str, options: dict[str, Any],
-        staged_cookies: Path | None, cancelled: threading.Event,
-    ) -> tuple[yt_dlp.YoutubeDL, dict[str, Any]]:
-        # A configured session can go straight to the TV player on Render,
-        # where an anonymous request has repeatedly received HTTP 429.
-        clients = ("tv_downgraded", None, "web") if staged_cookies else (None,)
+        staged_cookies: Path | None, cancelled: threading.Event, *, try_mobile: bool,
+    ) -> tuple[yt_dlp.YoutubeDL, dict[str, Any], str]:
+        fallback_clients = ("tv_downgraded", "default", "web") if staged_cookies else ("default",)
+        clients = ("mobile", *fallback_clients) if try_mobile else fallback_clients
         for index, client in enumerate(clients):
             if cancelled.is_set():
                 raise DownloadFailedError("Download cancelled.")
             attempt_opts = options
-            if client:
-                youtube_args = {**options["extractor_args"]["youtube"], "player_client": [client]}
+            if client != "default":
+                player_clients = ["android", "ios"] if client == "mobile" else [client]
+                youtube_args = {**options["extractor_args"]["youtube"], "player_client": player_clients}
                 if client == "tv_downgraded":
                     youtube_args["player_skip"] = ["initial_data"]
                 attempt_opts = {
                     **options,
-                    "cookiefile": str(staged_cookies),
                     "extractor_args": {"youtube": youtube_args},
                 }
+                if client != "mobile":
+                    attempt_opts["cookiefile"] = str(staged_cookies)
 
             started = time.perf_counter()
             ydl = session.enter_context(yt_dlp.YoutubeDL(attempt_opts))
@@ -234,11 +237,11 @@ class YtDlpAudioProvider:
                 logger.info(
                     "YouTube extraction attempt",
                     extra={
-                        "video_id": video_id, "client": client or "public",
+                        "video_id": video_id, "client": client,
                         "elapsed_ms": int((time.perf_counter() - started) * 1000),
                     },
                 )
-            return ydl, metadata
+            return ydl, metadata, client
         raise DownloadFailedError("No YouTube extraction attempt completed.")
 
     def _download_audio_sync(
@@ -264,42 +267,60 @@ class YtDlpAudioProvider:
                     "format": self._format_selector(),
                     "outtmpl": str(temp_dir / f"{video_id}.%(ext)s"),
                     "progress_hooks": [check_progress],
-                    "concurrent_fragment_downloads": 4,
                     "skip_unavailable_fragments": False,
                     "no_warnings": False,
                 }
             )
 
-            t_probe_start = time.perf_counter()
+            probe_sec = transfer_sec = 0.0
             with ExitStack() as session:
                 cookies = self._cookie_resolver.stage_writable_copy(temp_dir)
-                ydl, meta = self._extract_audio(session, url, video_id, dl_opts, cookies, cancelled)
-                t_probe_end = time.perf_counter()
+                for try_mobile in (True, False):
+                    phase = "extract"
+                    probe_started = time.perf_counter()
+                    ydl, meta, client = self._extract_audio(
+                        session, url, video_id, dl_opts, cookies, cancelled, try_mobile=try_mobile,
+                    )
+                    probe_sec += time.perf_counter() - probe_started
 
-                if not isinstance(meta, dict):
-                    raise VideoUnavailableError("Could not read video metadata.")
-                if meta.get("is_live"):
-                    raise VideoUnavailableError("Live streams cannot be downloaded.")
+                    if not isinstance(meta, dict):
+                        raise VideoUnavailableError("Could not read video metadata.")
+                    if meta.get("is_live"):
+                        raise VideoUnavailableError("Live streams cannot be downloaded.")
 
-                estimated_size = meta.get("filesize") or meta.get("filesize_approx")
-                if isinstance(estimated_size, (int, float)) and estimated_size > self._max_file_bytes:
-                    raise FileTooLargeError("Selected audio stream exceeds Telegram 50 MB limit.")
+                    estimated_size = meta.get("filesize") or meta.get("filesize_approx")
+                    if isinstance(estimated_size, (int, float)) and estimated_size > self._max_file_bytes:
+                        raise FileTooLargeError("Selected audio stream exceeds Telegram 50 MB limit.")
 
-                phase = "download"
-                check_progress({})
-                logger.info(
-                    "YouTube audio format selected",
-                    extra={
-                        "video_id": video_id,
-                        "format_id": meta.get("format_id"),
-                        "protocol": meta.get("protocol"),
-                        "ext": meta.get("ext"),
-                    },
-                )
-                dl_info = ydl.process_ie_result(meta, download=True) or meta
-                t_dl_end = time.perf_counter()
+                    phase = "download"
+                    check_progress({})
+                    logger.info(
+                        "YouTube audio format selected",
+                        extra={
+                            "video_id": video_id,
+                            "client": client,
+                            "format_id": meta.get("format_id"),
+                            "protocol": meta.get("protocol"),
+                            "ext": meta.get("ext"),
+                        },
+                    )
+                    transfer_started = time.perf_counter()
+                    try:
+                        dl_info = ydl.process_ie_result(meta, download=True) or meta
+                    except DownloadError as exc:
+                        if client != "mobile" or not _can_retry_extraction(exc):
+                            raise
+                        logger.info("YouTube mobile stream rejected; trying fallback", extra={"video_id": video_id})
+                        session.close()
+                        for partial in temp_dir.glob(f"{video_id}.*"):
+                            partial.unlink()
+                    else:
+                        break
+                    finally:
+                        transfer_sec += time.perf_counter() - transfer_started
 
             phase = "convert"
+            convert_started = time.perf_counter()
             check_progress({})
             raw_duration = dl_info.get("duration") or meta.get("duration")
             duration_seconds = int(raw_duration) if isinstance(raw_duration, (int, float)) else None
@@ -312,8 +333,8 @@ class YtDlpAudioProvider:
                 raise FileTooLargeError("Audio file exceeds Telegram 50 MB limit.")
 
             metrics = DownloadMetrics(
-                probe_ms=int((t_probe_end - t_probe_start) * 1000),
-                download_ms=int((t_dl_end - t_probe_end) * 1000),
+                probe_ms=int(probe_sec * 1000),
+                download_ms=int(transfer_sec * 1000),
                 format_id=str(meta.get("format_id") or "unknown"),
                 extension=audio_path.suffix.lstrip("."),
                 protocol=str(meta.get("protocol") or "unknown"),
@@ -326,7 +347,7 @@ class YtDlpAudioProvider:
                     "queue_ms": queue_ms,
                     "probe_ms": metrics.probe_ms,
                     "download_ms": metrics.download_ms,
-                    "convert_ms": int((time.perf_counter() - t_dl_end) * 1000),
+                    "convert_ms": int((time.perf_counter() - convert_started) * 1000),
                     "format_id": metrics.format_id,
                     "ext": metrics.extension,
                     "protocol": metrics.protocol,

@@ -210,31 +210,32 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, target)
             run.assert_called_once_with(source, target, ["-c:a", "copy"])
 
-    def test_in_memory_cache_lru_eviction(self) -> None:
+    async def test_in_memory_cache_lru_eviction(self) -> None:
         cache = InMemoryFileIdCache(max_entries=2)
-        cache.set("aaaaaaaaaaa", "f1")
-        cache.set("bbbbbbbbbbb", "f2")
-        self.assertEqual(cache.get("aaaaaaaaaaa"), "f1")
-        cache.set("ccccccccccc", "f3")
-        self.assertIsNone(cache.get("bbbbbbbbbbb"))
-        self.assertEqual(cache.get("aaaaaaaaaaa"), "f1")
-        cache.invalidate("aaaaaaaaaaa")
-        self.assertIsNone(cache.get("aaaaaaaaaaa"))
+        await cache.set("aaaaaaaaaaa", "f1", "One")
+        await cache.set("bbbbbbbbbbb", "f2", "Two")
+        self.assertEqual(await cache.get("aaaaaaaaaaa"), "f1")
+        await cache.set("ccccccccccc", "f3", "Three")
+        self.assertIsNone(await cache.get("bbbbbbbbbbb"))
+        await cache.invalidate("aaaaaaaaaaa", "older")
+        self.assertEqual(await cache.get("aaaaaaaaaaa"), "f1")
+        await cache.invalidate("aaaaaaaaaaa", "f1")
+        self.assertIsNone(await cache.get("aaaaaaaaaaa"))
 
-    def test_file_id_cache_survives_restart_and_keeps_recent_entries(self) -> None:
+    async def test_file_id_cache_survives_restart_and_keeps_recent_entries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "audio.sqlite3"
             cache = InMemoryFileIdCache(max_entries=2, path=path)
-            cache.set("aaaaaaaaaaa", "f1")
-            cache.set("bbbbbbbbbbb", "f2")
-            cache.get("aaaaaaaaaaa")
-            cache.set("ccccccccccc", "f3")
+            await cache.set("aaaaaaaaaaa", "f1", "One")
+            await cache.set("bbbbbbbbbbb", "f2", "Two")
+            await cache.get("aaaaaaaaaaa")
+            await cache.set("ccccccccccc", "f3", "Three")
 
             reopened = InMemoryFileIdCache(max_entries=2, path=path)
-            self.assertEqual(reopened.get("aaaaaaaaaaa"), "f1")
-            self.assertIsNone(reopened.get("bbbbbbbbbbb"))
-            reopened.invalidate("ccccccccccc")
-            self.assertIsNone(InMemoryFileIdCache(path=path).get("ccccccccccc"))
+            self.assertEqual(await reopened.get("aaaaaaaaaaa"), "f1")
+            self.assertIsNone(await reopened.get("bbbbbbbbbbb"))
+            await reopened.invalidate("ccccccccccc", "f3")
+            self.assertIsNone(await InMemoryFileIdCache(path=path).get("ccccccccccc"))
 
     async def test_cancelled_download_holds_slot_and_cleans_late_result(self) -> None:
         provider = YtDlpAudioProvider()
@@ -347,9 +348,12 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
                 await provider.download_audio("dQw4w9WgXcQ")
 
     async def test_provider_single_pass_native_m4a_and_cleanup(self) -> None:
+        captured_opts = []
+
         class DownloadYDL:
             def __init__(self, opts: dict[str, Any]) -> None:
                 self._opts = opts
+                captured_opts.append(opts)
 
             def __enter__(self) -> DownloadYDL:
                 return self
@@ -388,31 +392,40 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
             assert asset.metrics is not None
             self.assertEqual(asset.metrics.format_id, "140")
             self.assertEqual(asset.metrics.protocol, "https")
+            [opts] = captured_opts
+            self.assertEqual(opts["extractor_args"]["youtube"]["player_client"], ["android", "ios"])
+            self.assertEqual(opts["concurrent_fragment_downloads"], 4)
+            self.assertEqual(opts["socket_timeout"], 15)
+            self.assertTrue(opts["noplaylist"])
         finally:
             provider.cleanup(asset.temp_dir)
 
         self.assertFalse(asset.temp_dir.exists())
 
-    async def test_download_tries_configured_cookies_then_public_player(self) -> None:
+    async def test_download_tries_mobile_then_configured_cookies_then_public_player(self) -> None:
         from app.modules.youtube.infrastructure import ytdlp_provider
 
         with tempfile.TemporaryDirectory() as tmp:
             cookies = Path(tmp) / "cookies.txt"
             cookies.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
             provider = YtDlpAudioProvider(cookie_resolver=CookieResolver(str(cookies)))
-            anonymous, authenticated = MagicMock(), MagicMock()
+            mobile, anonymous, authenticated = MagicMock(), MagicMock(), MagicMock()
+            mobile.__enter__.return_value = mobile
+            mobile.extract_info.return_value = {"id": "Vj35pfKvF08"}
+            mobile.process_ie_result.side_effect = DownloadError("HTTP Error 403: Forbidden")
             anonymous.__enter__.return_value = anonymous
             authenticated.__enter__.return_value = authenticated
             authenticated.extract_info.side_effect = DownloadError("Requested format is not available")
             anonymous.extract_info.return_value = {"is_live": True}
 
             with patch.object(
-                ytdlp_provider.yt_dlp, "YoutubeDL", side_effect=[authenticated, anonymous]
+                ytdlp_provider.yt_dlp, "YoutubeDL", side_effect=[mobile, authenticated, anonymous]
             ) as factory, self.assertRaises(VideoUnavailableError):
                 await provider.download_audio("Vj35pfKvF08")
 
-            self.assertIn("cookiefile", factory.call_args_list[0].args[0])
-            self.assertNotIn("cookiefile", factory.call_args_list[1].args[0])
+            self.assertNotIn("cookiefile", factory.call_args_list[0].args[0])
+            self.assertIn("cookiefile", factory.call_args_list[1].args[0])
+            self.assertNotIn("cookiefile", factory.call_args_list[2].args[0])
 
 
 class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
@@ -471,7 +484,7 @@ class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
         self.assertIn("نتائج الأرشيف", status.edit_text.await_args.args[0])
 
     async def test_direct_link_reuses_a_cached_file_without_search(self) -> None:
-        self.cache.set("Vj35pfKvF08", "CACHED_ID")
+        await self.cache.set("Vj35pfKvF08", "CACHED_ID", "Recording")
         status_msg = MagicMock(spec=Message, answer_audio=AsyncMock(), delete=AsyncMock())
         msg = MagicMock(
             spec=Message,
@@ -601,14 +614,20 @@ class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
         cb.message = status_msg
         cb.answer = AsyncMock()
 
-        await self.handlers.handle_download(cb)
+        with self.assertLogs("app.modules.youtube.presentation.handlers", level="INFO") as logs:
+            await self.handlers.handle_download(cb)
 
         self.assertEqual(status_msg.edit_text.await_count, 2)
         status_msg.answer_audio.assert_awaited_once()
         status_msg.delete.assert_awaited_once()
         self.mock_provider.cleanup.assert_called_once_with(temp_dir)
         self.assertFalse(temp_dir.exists())
-        self.assertEqual(self.cache.get("dQw4w9WgXcQ"), "CACHED_FILE_ID_123")
+        self.assertEqual(await self.cache.get("dQw4w9WgXcQ"), "CACHED_FILE_ID_123")
+        record = logs.records[-1]
+        self.assertEqual(record.getMessage(), "Telegram audio delivered")
+        self.assertGreaterEqual(record.download_sec, 0)
+        self.assertGreaterEqual(record.upload_sec, 0)
+        self.assertIsNotNone(record.file_size_mb)
 
         # Second click hits Telegram file_id cache immediately without calling provider.
         self.mock_provider.download_audio.reset_mock()

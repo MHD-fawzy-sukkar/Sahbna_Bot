@@ -174,19 +174,30 @@ class YouTubeHandlers:
         self, status_msg: Message, video_id: str, started: float, *, already_waiting: bool
     ) -> None:
         # Fast path: instant delivery from Telegram file_id cache.
-        cached_file_id = self._fetch.get_cached_file_id(video_id)
+        cache_started = time.perf_counter()
+        cached_file_id = await self._fetch.get_cached_file_id(video_id)
+        cache_lookup_sec = time.perf_counter() - cache_started
+        logger.info(
+            "Telegram audio cache lookup",
+            extra={"video_id": video_id, "cached": cached_file_id is not None,
+                   "cache_lookup_sec": round(cache_lookup_sec, 3)},
+        )
         if cached_file_id is not None:
+            upload_started = time.perf_counter()
             try:
                 if cached_file_id.startswith(_VOICE_FILE_ID_PREFIX):
-                    await status_msg.answer_voice(
+                    sent = await status_msg.answer_voice(
                         voice=cached_file_id.removeprefix(_VOICE_FILE_ID_PREFIX)
                     )
                 elif cached_file_id.startswith(_ARCHIVE_FILE_ID_PREFIX):
                     audio_id, _, caption = cached_file_id.removeprefix(_ARCHIVE_FILE_ID_PREFIX).partition(":")
-                    await status_msg.answer_audio(audio=audio_id, caption=caption, parse_mode=None)
+                    sent = await status_msg.answer_audio(audio=audio_id, caption=caption, parse_mode=None)
                 else:
-                    await status_msg.answer_audio(audio=cached_file_id)
-                self._log_delivery(video_id, started, cached=True)
+                    sent = await status_msg.answer_audio(audio=cached_file_id)
+                self._log_delivery(
+                    video_id, started, cached=True, upload_sec=time.perf_counter() - upload_started,
+                    download_sec=0.0, file_size_mb=self._telegram_file_size_mb(sent),
+                )
                 with contextlib.suppress(TelegramBadRequest):
                     await status_msg.delete()
                 return
@@ -195,11 +206,11 @@ class YouTubeHandlers:
                 if not any(reason in str(exc).lower() for reason in (
                     "wrong file identifier", "file_id not found", "invalid file id",
                 )):
-                    await self._show_delivery_error(status_msg, video_id, exc)
+                    await self._show_delivery_error(status_msg, video_id, exc, upload_started)
                     return
-                self._fetch.invalidate_cache(video_id)
+                await self._fetch.invalidate_cache(video_id, cached_file_id)
             except TelegramAPIError as exc:
-                await self._show_delivery_error(status_msg, video_id, exc)
+                await self._show_delivery_error(status_msg, video_id, exc, upload_started)
                 return
 
         if not already_waiting:
@@ -225,15 +236,29 @@ class YouTubeHandlers:
                     # recording via the bot's regular multipart upload.
                     logger.info("Telegram declined archive URL", extra={"track_id": video_id})
                 except TelegramAPIError as exc:
-                    await self._show_delivery_error(status_msg, video_id, exc)
+                    await self._show_delivery_error(status_msg, video_id, exc, upload_started)
                     return
                 else:
                     await self._finish_delivery(
-                        status_msg, video_id, started, upload_started, sent, remote.caption
+                        status_msg, video_id, started, upload_started, sent,
+                        title=remote.title, caption=remote.caption, download_sec=0.0,
                     )
                     return
 
+            download_started = time.perf_counter()
             asset = await self._fetch.download_fresh(video_id)
+            fetch_sec = time.perf_counter() - download_started
+            metrics = asset.metrics
+            download_sec = (metrics.probe_ms + metrics.download_ms) / 1000 if metrics else fetch_sec
+            file_size_mb = None
+            with contextlib.suppress(OSError):
+                size = metrics.size_bytes if metrics else asset.file_path.stat().st_size
+                file_size_mb = round(size / 1_000_000, 3)
+            logger.info(
+                "Telegram audio ready for upload",
+                extra={"video_id": video_id, "download_sec": round(download_sec, 3),
+                       "fetch_sec": round(fetch_sec, 3), "file_size_mb": file_size_mb},
+            )
 
             with contextlib.suppress(TelegramBadRequest):
                 await status_msg.edit_text("جاري الرفع إلى تيليغرام... 📤", reply_markup=None)
@@ -259,10 +284,11 @@ class YouTubeHandlers:
                         **caption_options,
                     )
             except TelegramAPIError as exc:
-                await self._show_delivery_error(status_msg, video_id, exc)
+                await self._show_delivery_error(status_msg, video_id, exc, t_upload_start)
                 return
             await self._finish_delivery(
-                status_msg, video_id, started, t_upload_start, sent, asset.caption
+                status_msg, video_id, started, t_upload_start, sent,
+                title=asset.title, caption=asset.caption, download_sec=download_sec, file_size_mb=file_size_mb,
             )
         except TimeoutError:
             logger.warning("YouTube download timed out", extra={"video_id": video_id})
@@ -292,44 +318,59 @@ class YouTubeHandlers:
 
     async def _finish_delivery(
         self, status_msg: Message, track_id: str, started: float, upload_started: float,
-        sent: Message, caption: str | None,
+        sent: Message, *, title: str, caption: str | None, download_sec: float,
+        file_size_mb: float | None = None,
     ) -> None:
         self._log_delivery(
             track_id, started, cached=False,
-            upload_ms=int((time.perf_counter() - upload_started) * 1000),
+            upload_sec=time.perf_counter() - upload_started, download_sec=download_sec,
+            file_size_mb=file_size_mb if file_size_mb is not None else self._telegram_file_size_mb(sent),
         )
         if isinstance(sent, Message):
             if sent.audio is not None:
                 audio_id = sent.audio.file_id
                 if caption:
                     audio_id = f"{_ARCHIVE_FILE_ID_PREFIX}{audio_id}:{caption}"
-                self._fetch.remember_file_id(track_id, audio_id)
+                await self._fetch.remember_file_id(track_id, audio_id, title)
             elif sent.voice is not None:
-                self._fetch.remember_file_id(track_id, f"{_VOICE_FILE_ID_PREFIX}{sent.voice.file_id}")
+                await self._fetch.remember_file_id(track_id, f"{_VOICE_FILE_ID_PREFIX}{sent.voice.file_id}", title)
         with contextlib.suppress(TelegramBadRequest):
             await status_msg.delete()
 
     @staticmethod
+    def _telegram_file_size_mb(sent: Message) -> float | None:
+        if not isinstance(sent, Message):
+            return None
+        media = sent.audio or sent.voice
+        size = media.file_size if media is not None else None
+        return round(size / 1_000_000, 3) if isinstance(size, int) else None
+
+    @staticmethod
     def _log_delivery(
-        video_id: str, started: float, *, cached: bool, upload_ms: int | None = None
+        video_id: str, started: float, *, cached: bool, upload_sec: float,
+        download_sec: float, file_size_mb: float | None,
     ) -> None:
         logger.info(
             "Telegram audio delivered",
             extra={
                 "video_id": video_id,
                 "cached": cached,
-                "upload_ms": upload_ms,
+                "download_sec": round(download_sec, 3),
+                "upload_sec": round(upload_sec, 3),
+                "upload_ms": int(upload_sec * 1000),
+                "file_size_mb": file_size_mb,
                 "click_to_send_ms": int((time.perf_counter() - started) * 1000),
             },
         )
 
     @staticmethod
     async def _show_delivery_error(
-        status_msg: Message, video_id: str, error: TelegramAPIError
+        status_msg: Message, video_id: str, error: TelegramAPIError, upload_started: float,
     ) -> None:
         logger.warning(
             "Telegram audio delivery failed",
-            extra={"video_id": video_id, "error_type": type(error).__name__},
+            extra={"video_id": video_id, "error_type": type(error).__name__,
+                   "upload_sec": round(time.perf_counter() - upload_started, 3)},
         )
         with contextlib.suppress(TelegramAPIError):
             await status_msg.edit_text("تعذّر إرسال الصوت إلى تيليغرام. جرّب مرة ثانية ❌.")

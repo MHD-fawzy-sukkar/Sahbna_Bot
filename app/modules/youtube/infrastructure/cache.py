@@ -51,7 +51,7 @@ class InMemoryFileIdCache:
         except sqlite3.Error:
             logger.warning("Could not update Telegram audio cache on disk", exc_info=True)
 
-    def get(self, video_id: str) -> str | None:
+    async def get(self, video_id: str) -> str | None:
         file_id = self._store.get(video_id)
         if file_id is not None:
             self._store.move_to_end(video_id)
@@ -62,7 +62,7 @@ class InMemoryFileIdCache:
             )
         return file_id
 
-    def set(self, video_id: str, file_id: str) -> None:
+    async def set(self, video_id: str, file_id: str, title: str) -> None:
         self._store[video_id] = file_id
         self._store.move_to_end(video_id)
         while len(self._store) > self._max_entries:
@@ -74,9 +74,10 @@ class InMemoryFileIdCache:
             prune=True,
         )
 
-    def invalidate(self, video_id: str) -> None:
-        self._store.pop(video_id, None)
-        self._write("DELETE FROM audio_cache WHERE video_id = ?", (video_id,))
+    async def invalidate(self, video_id: str, rejected_file_id: str) -> None:
+        if self._store.get(video_id) == rejected_file_id:
+            self._store.pop(video_id, None)
+        self._write("DELETE FROM audio_cache WHERE video_id = ? AND file_id = ?", (video_id, rejected_file_id))
 
     def clear(self) -> None:
         self._store.clear()

@@ -57,14 +57,14 @@ class FetchAudioUseCase:
     def get_remote_audio(self, track_id: str) -> RemoteAudio | None:
         return self._remote_audio(track_id) if self._remote_audio else None
 
-    def get_cached_file_id(self, video_id: str) -> str | None:
-        return self._cache.get(video_id)
+    async def get_cached_file_id(self, video_id: str) -> str | None:
+        return await self._cache.get(video_id)
 
-    def remember_file_id(self, video_id: str, file_id: str) -> None:
-        self._cache.set(video_id, file_id)
+    async def remember_file_id(self, video_id: str, file_id: str, title: str) -> None:
+        await self._cache.set(video_id, file_id, title)
 
-    def invalidate_cache(self, video_id: str) -> None:
-        self._cache.invalidate(video_id)
+    async def invalidate_cache(self, video_id: str, rejected_file_id: str) -> None:
+        await self._cache.invalidate(video_id, rejected_file_id)
 
     async def download_fresh(self, video_id: str) -> AudioAsset:
         if not is_valid_track_id(video_id):

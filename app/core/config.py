@@ -43,6 +43,10 @@ class Settings(BaseSettings):
         default=None,
         description="Optional path to a Netscape cookies.txt file for yt-dlp (e.g. /etc/secrets/cookies.txt).",
     )
+    database_url: SecretStr | None = Field(
+        default=None,
+        description="Optional PostgreSQL DSN for the Telegram audio cache.",
+    )
 
     @field_validator("bot_token")
     @classmethod

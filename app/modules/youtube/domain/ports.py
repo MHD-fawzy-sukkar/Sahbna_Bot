@@ -24,11 +24,11 @@ class AudioProviderPort(Protocol):
 class FileIdCachePort(Protocol):
     """Contract for caching Telegram file_ids keyed by YouTube video_id."""
 
-    def get(self, video_id: str) -> str | None:
+    async def get(self, video_id: str) -> str | None:
         """Return a cached Telegram file_id if present."""
 
-    def set(self, video_id: str, file_id: str) -> None:
+    async def set(self, video_id: str, file_id: str, title: str) -> None:
         """Store a Telegram file_id for instant future reuse."""
 
-    def invalidate(self, video_id: str) -> None:
+    async def invalidate(self, video_id: str, rejected_file_id: str) -> None:
         """Remove a stale or rejected file_id from the cache."""

@@ -3,6 +3,7 @@ aiogram>=3.15.0,<4.0.0
 
 # Async HTTP Server (Health Check) & Client
 aiohttp>=3.10.0,<4.0.0
+asyncpg>=0.30.0,<1.0.0
 
 # Configuration Management & Validation
 pydantic>=2.9.0,<3.0.0
