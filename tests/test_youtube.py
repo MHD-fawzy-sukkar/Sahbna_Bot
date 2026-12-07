@@ -427,6 +427,21 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
             self.assertIn("cookiefile", factory.call_args_list[1].args[0])
             self.assertNotIn("cookiefile", factory.call_args_list[2].args[0])
 
+    async def test_mobile_unavailable_error_tries_default_player(self) -> None:
+        mobile = MagicMock()
+        mobile.__enter__.return_value = mobile
+        mobile.extract_info.side_effect = DownloadError("ERROR: [youtube] This video is unavailable")
+        default = MagicMock()
+        default.__enter__.return_value = default
+        default.extract_info.return_value = {"is_live": True}
+        provider = YtDlpAudioProvider(cookie_resolver=MagicMock(stage_writable_copy=MagicMock(return_value=None)))
+
+        with patch("app.modules.youtube.infrastructure.ytdlp_provider.yt_dlp.YoutubeDL",
+                   side_effect=[mobile, default]) as factory, self.assertRaises(VideoUnavailableError):
+            await provider.download_audio("Vj35pfKvF08")
+
+        self.assertEqual(factory.call_count, 2)
+
 
 class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:

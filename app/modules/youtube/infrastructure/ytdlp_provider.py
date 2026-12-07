@@ -215,7 +215,9 @@ class YtDlpAudioProvider:
             if client != "default":
                 player_clients = ["android", "ios"] if client == "mobile" else [client]
                 youtube_args = {**options["extractor_args"]["youtube"], "player_client": player_clients}
-                if client == "tv_downgraded":
+                if client == "mobile":
+                    youtube_args["player_skip"] = ["webpage", "initial_data"]
+                elif client == "tv_downgraded":
                     youtube_args["player_skip"] = ["initial_data"]
                 attempt_opts = {
                     **options,
@@ -229,7 +231,8 @@ class YtDlpAudioProvider:
             try:
                 metadata = ydl.extract_info(url, download=False)
             except DownloadError as exc:
-                if index == len(clients) - 1 or not _can_retry_extraction(exc):
+                mobile_unavailable = client == "mobile" and "this video is unavailable" in str(exc).lower()
+                if index == len(clients) - 1 or not (_can_retry_extraction(exc) or mobile_unavailable):
                     raise
                 session.close()
                 continue
