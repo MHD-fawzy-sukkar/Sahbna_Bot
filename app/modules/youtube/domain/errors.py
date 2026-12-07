@@ -21,3 +21,7 @@ class BotBlockedError(YouTubeError):
 
 class DownloadFailedError(YouTubeError):
     """Raised when extraction, download, or fallback audio conversion fails."""
+
+
+class ArchiveSearchError(YouTubeError):
+    """Raised when Internet Archive search is unavailable."""

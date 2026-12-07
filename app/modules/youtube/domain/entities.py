@@ -21,6 +21,7 @@ class YouTubeTrack:
     uploader: str | None = None
     source: str = "youtube"
     source_url: str | None = None
+    can_download: bool = True
 
     @property
     def url(self) -> str:

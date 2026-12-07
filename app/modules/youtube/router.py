@@ -16,7 +16,7 @@ from app.modules.youtube.application.use_cases import (
     SearchTracksUseCase,
 )
 from app.modules.youtube.infrastructure.cache import InMemoryFileIdCache
-from app.modules.youtube.infrastructure.archive_provider import ArchiveFirstAudioProvider
+from app.modules.youtube.infrastructure.archive_provider import ArchiveAudioProvider
 from app.modules.youtube.infrastructure.cookies import CookieResolver
 from app.modules.youtube.infrastructure.ffmpeg import FfmpegAudioConverter
 from app.modules.youtube.infrastructure.ytdlp_provider import YtDlpAudioProvider
@@ -28,17 +28,18 @@ def create_youtube_router() -> Router:
     cookie_resolver = CookieResolver()
     converter = FfmpegAudioConverter()
     youtube = YtDlpAudioProvider(cookie_resolver=cookie_resolver, converter=converter)
-    provider = ArchiveFirstAudioProvider(youtube)
+    archive = ArchiveAudioProvider(youtube)
     cache_path = os.getenv("YT_FILE_ID_CACHE_PATH")
     cache = InMemoryFileIdCache(max_entries=500, path=Path(cache_path) if cache_path else None)
 
-    search_use_case = SearchTracksUseCase(provider=provider)
-    fetch_use_case = FetchAudioUseCase(provider=provider, cache=cache, remote_audio=provider.get_remote_audio)
+    search_use_case = SearchTracksUseCase(provider=youtube)
+    fetch_use_case = FetchAudioUseCase(provider=archive, cache=cache, remote_audio=archive.get_remote_audio)
 
     slice_router = Router(name="youtube")
     YouTubeHandlers(
         search_use_case=search_use_case,
         fetch_use_case=fetch_use_case,
+        archive_search_use_case=SearchTracksUseCase(provider=archive),
     ).register(slice_router)
     return slice_router
 

@@ -20,12 +20,16 @@ Modular, production-ready Telegram bot built with **Python 3.11+**, **aiogram 3.
 
 ## Music search
 
-Send `يوت أنت عمري ساعة`, `يوت الهوى سلطان جورج وسوف`, or `يوت رمل الماية`.
-Archive results show the recording duration. The bot asks Telegram to fetch eligible
-MP3s directly and uploads the same file itself if Telegram rejects the URL.
-If the index has no match, the bot searches YouTube.
-Use `يوت يوتيوب <search text>` to search YouTube explicitly, or send
-`يوت <YouTube video link>` to use a specific video.
+Send `يوت <song title>` to search YouTube, or `يوت <YouTube video link>`
+to use a specific video. Send `بحث أنت عمري ساعة`, `بحث الهوى سلطان جورج وسوف`,
+or `بحث حبيب القلب محمد عبد الوهاب` to search Internet Archive. If the curated indexes have no
+match, the bot searches Internet Archive's live audio catalog and checks the returned
+items for public MP3 files matching the title or artist. Coverage depends on the
+metadata supplied by Archive contributors.
+
+Archive results show the recording duration when available. The bot asks Telegram
+to fetch eligible MP3s directly and uploads the same file if Telegram rejects the URL.
+Recordings that exceed the upload limit open on Internet Archive.
 
 The Arabic classics index records the precise archive file, artist, and duration
 for each version, including the [60:30 Morocco recording of Enta Omri](https://archive.org/details/EntaOmri-tessgilette-zemene).

@@ -1,13 +1,15 @@
-"""Use the bundled Arabic music indexes before falling back to YouTube."""
+"""Find recordings in Internet Archive and retrieve their MP3 files."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import re
 import tempfile
 import unicodedata
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -15,7 +17,12 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 
 from app.modules.youtube.domain.entities import MAX_TELEGRAM_AUDIO_BYTES, AudioAsset, RemoteAudio, YouTubeTrack
-from app.modules.youtube.domain.errors import DownloadFailedError, FileTooLargeError, VideoUnavailableError
+from app.modules.youtube.domain.errors import (
+    ArchiveSearchError,
+    DownloadFailedError,
+    FileTooLargeError,
+    VideoUnavailableError,
+)
 from app.modules.youtube.domain.ports import AudioProviderPort
 
 logger = logging.getLogger(__name__)
@@ -25,14 +32,33 @@ _SOURCE = "https://zenodo.org/records/1291776"
 _ARABIC_VARIANTS = str.maketrans("أإآٱىة", "اااايه")
 _ARCHIVE_ORIGIN = "https://archive.org"
 _TELEGRAM_URL_AUDIO_LIMIT = 20_000_000
+_ARCHIVE_ITEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
+_MAX_SEARCH_ITEMS = 8
+_MAX_ONLINE_RECORDINGS = 512
 
 
-def _words(text: str) -> list[str]:
+def _words(text: str, *, normalize_arabic: bool = True) -> list[str]:
     plain = "".join(
         char for char in unicodedata.normalize("NFKC", text.casefold())
         if not unicodedata.combining(char) and char != "ـ"
     )
-    return re.findall(r"[^\W_]+", plain.translate(_ARABIC_VARIANTS))
+    return re.findall(r"[^\W_]+", plain.translate(_ARABIC_VARIANTS) if normalize_arabic else plain)
+
+
+def _text(value: object) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        return next((part.strip() for part in value if isinstance(part, str) and part.strip()), "")
+    return ""
+
+
+def _duration(value: object) -> int | None:
+    try:
+        seconds = float(str(value))
+        return round(seconds) if 0 < seconds < 86400 else None
+    except ValueError:
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,12 +100,14 @@ class ArchiveRecording:
         )
 
 
-class ArchiveFirstAudioProvider:
-    """Search the local indexes and fetch their MP3s on demand."""
+class ArchiveAudioProvider:
+    """Search local and live Archive metadata, with shared audio delivery for YouTube IDs."""
 
     def __init__(self, youtube: AudioProviderPort, index_path: Path = _INDEX_PATH) -> None:
         self._youtube = youtube
         self._records: dict[str, ArchiveRecording] = {}
+        self._online_records: OrderedDict[str, ArchiveRecording] = OrderedDict()
+        self._metadata_requests = asyncio.Semaphore(8)
         self._index: list[tuple[ArchiveRecording, tuple[str, ...], frozenset[str]]] = []
         rows = json.loads(index_path.read_text(encoding="utf-8"))
         if index_path == _INDEX_PATH:
@@ -97,13 +125,9 @@ class ArchiveFirstAudioProvider:
             self._index.append((track, title, searchable))
 
     async def search(self, query: str, limit: int = 3) -> list[YouTubeTrack]:
-        # Users can explicitly choose YouTube even when the archive has a match.
-        if query.startswith("يوتيوب "):
-            return await self._youtube.search(query.removeprefix("يوتيوب ").strip(), limit)
-
         query_words = _words(query)
-        if not query_words:
-            return await self._youtube.search(query, limit)
+        if not query_words or limit < 1:
+            return []
 
         wanted = set(query_words)
         matches = [
@@ -111,20 +135,138 @@ class ArchiveFirstAudioProvider:
             for recording, title, searchable in self._index
             if wanted.issubset(searchable)
         ]
-        if not matches:
-            return await self._youtube.search(query, limit)
         matches.sort(key=lambda hit: (-hit[0], -hit[1].priority, hit[1].size))
+        recordings = [recording for _, recording in matches[:limit]]
+        if not recordings:
+            recordings = await self._search_online(query, wanted, limit)
+
         return [
             YouTubeTrack(
                 recording.track_id, recording.title, recording.duration, recording.artist,
-                source="archive",
-                source_url=recording.item_url,
+                source="archive", source_url=recording.item_url,
+                can_download=recording.size <= MAX_TELEGRAM_AUDIO_BYTES,
             )
-            for _, recording in matches[:limit]
+            for recording in recordings
         ]
 
+    async def _search_online(self, query: str, wanted: set[str], limit: int) -> list[ArchiveRecording]:
+        if len(query) > 160 or len(wanted) > 12:
+            return []
+        terms = []
+        title_terms = []
+        for word in dict.fromkeys(_words(query, normalize_arabic=False)):
+            variants = {word, word.translate(_ARABIC_VARIANTS)}
+            if word.startswith("ا"):
+                variants.update(letter + word[1:] for letter in "أإآ")
+            if word.endswith("ه"):
+                variants.add(word[:-1] + "ة")
+            if word.endswith("ي"):
+                variants.add(word[:-1] + "ى")
+            title_terms.append("(" + " OR ".join(f'title:"{variant}"' for variant in sorted(variants)) + ")")
+            terms.append("(" + " OR ".join(
+                f'{field}:"{variant}"{boost}'
+                for variant in sorted(variants)
+                for field, boost in (("title", "^4"), ("creator", "^3"), ("subject", "^2"), ("description", ""))
+            ) + ")")
+        timeout = aiohttp.ClientTimeout(total=4, sock_connect=2, sock_read=3)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            results = await asyncio.gather(
+                self._search_items(session, title_terms, limit),
+                self._search_items(session, terms, _MAX_SEARCH_ITEMS),
+                return_exceptions=True,
+            )
+            if all(isinstance(result, Exception) for result in results):
+                raise ArchiveSearchError("Internet Archive search is unavailable.") from results[0]
+            identifiers = list(dict.fromkeys(
+                identifier for result in results if isinstance(result, list) for identifier in result
+            ))[:_MAX_SEARCH_ITEMS]
+            items = await asyncio.gather(
+                *(self._read_item(session, identifier, wanted) for identifier in identifiers),
+                return_exceptions=True,
+            )
+
+        candidates = [candidate for item in items if isinstance(item, list) for candidate in item]
+        if items and all(isinstance(item, Exception) for item in items):
+            raise ArchiveSearchError("Internet Archive item metadata is unavailable.")
+        candidates.sort(key=lambda hit: (-hit[0], hit[1].size))
+        recordings = [recording for _, recording in candidates[:limit]]
+        for recording in recordings:
+            self._online_records[recording.track_id] = recording
+            self._online_records.move_to_end(recording.track_id)
+        while len(self._online_records) > _MAX_ONLINE_RECORDINGS:
+            self._online_records.popitem(last=False)
+        return recordings
+
+    @staticmethod
+    async def _search_items(session: aiohttp.ClientSession, terms: list[str], rows: int) -> list[str]:
+        params = {
+            "q": "mediatype:audio AND " + " AND ".join(terms),
+            "fl[]": "identifier",
+            "rows": rows,
+            "output": "json",
+        }
+        async with session.get(
+            f"{_ARCHIVE_ORIGIN}/advancedsearch.php", params=params, allow_redirects=False
+        ) as response:
+            response.raise_for_status()
+            documents = (await response.json())["response"]["docs"]
+        return [
+            identifier for document in documents[:rows]
+            if _ARCHIVE_ITEM_ID.fullmatch(identifier := _text(document.get("identifier")))
+        ]
+
+    async def _read_item(
+        self, session: aiohttp.ClientSession, identifier: str, wanted: set[str]
+    ) -> list[tuple[int, ArchiveRecording]]:
+        async with self._metadata_requests:
+            async with session.get(f"{_ARCHIVE_ORIGIN}/metadata/{identifier}", allow_redirects=False) as response:
+                response.raise_for_status()
+                item = await response.json()
+
+        metadata = item.get("metadata", {})
+        if item.get("is_dark") or str(metadata.get("access-restricted-item")).lower() == "true":
+            return []
+        item_title = _text(metadata.get("title"))
+        item_artist = _text(metadata.get("creator"))
+        files = []
+        for file in item.get("files", []):
+            name = _text(file.get("name"))
+            if ("/" in name or "\\" in name or not name.lower().endswith(".mp3")
+                    or str(file.get("private")).lower() == "true"):
+                continue
+            try:
+                size = int(file.get("size", 0))
+            except (TypeError, ValueError):
+                continue
+            if size > 0:
+                files.append((file, name, size))
+
+        # An original MP3 and its bitrate variants are one recording.
+        originals = {name for file, name, size in files
+                     if not file.get("original") and size <= MAX_TELEGRAM_AUDIO_BYTES}
+        files = [(file, name, size) for file, name, size in files if file.get("original") not in originals]
+        track_count = len({file.get("original") or name for file, name, _ in files})
+        matches = {}
+        for file, name, size in files:
+            display_title = _text(file.get("title"))
+            stem = Path(name).stem
+            artist = _text(file.get("artist")) or item_artist
+            title_words = set(_words(" ".join((display_title, stem, item_title if track_count == 1 else ""))))
+            if not wanted <= title_words.union(_words(artist)):
+                continue
+            title = display_title or (item_title if track_count == 1 else stem) or stem
+            recording = ArchiveRecording(
+                identifier, name, title[:180], artist[:120], _duration(file.get("length")),
+                size, (), "Internet Archive", 0,
+            )
+            hit = (len(wanted & title_words), recording)
+            key = file.get("original") or name
+            if key not in matches or size < matches[key][1].size:
+                matches[key] = hit
+        return list(matches.values())
+
     def get_remote_audio(self, track_id: str) -> RemoteAudio | None:
-        recording = self._records.get(track_id)
+        recording = self._records.get(track_id) or self._online_records.get(track_id)
         if recording is None or recording.size >= _TELEGRAM_URL_AUDIO_LIMIT:
             return None
         return RemoteAudio(recording.audio_url, recording.title, recording.artist, recording.duration, recording.caption)
@@ -132,7 +274,7 @@ class ArchiveFirstAudioProvider:
     async def download_audio(self, video_id: str) -> AudioAsset:
         if not video_id.startswith("ar_"):
             return await self._youtube.download_audio(video_id)
-        recording = self._records.get(video_id)
+        recording = self._records.get(video_id) or self._online_records.get(video_id)
         if recording is None:
             raise VideoUnavailableError("Archive recording is no longer indexed.")
         if recording.size > MAX_TELEGRAM_AUDIO_BYTES:

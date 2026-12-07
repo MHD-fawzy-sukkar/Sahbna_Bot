@@ -26,7 +26,13 @@ def extract_youtube_query(text: str | None) -> str | None:
     if not trimmed.casefold().startswith(_TRIGGER_PREFIX):
         return None
     query = trimmed[len(_TRIGGER_PREFIX) :].strip()
-    return query or None
+    return query.removeprefix("يوتيوب ").strip() or None
+
+
+def extract_archive_query(text: str | None) -> str | None:
+    """Extract the title or artist from 'بحث <query>'."""
+    command, _, query = (text or "").strip().partition(" ")
+    return (query.strip() or None) if command == "بحث" else None
 
 
 def extract_youtube_video_id(query: str) -> str | None:

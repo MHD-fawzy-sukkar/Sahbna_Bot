@@ -25,6 +25,7 @@ from app.modules.youtube.domain.errors import (
     YouTubeError,
 )
 from app.modules.youtube.presentation.filters import (
+    extract_archive_query,
     extract_youtube_query,
     extract_youtube_video_id,
     is_bare_youtube_trigger,
@@ -49,9 +50,11 @@ class YouTubeHandlers:
         self,
         search_use_case: SearchTracksUseCase,
         fetch_use_case: FetchAudioUseCase,
+        archive_search_use_case: SearchTracksUseCase | None = None,
     ) -> None:
         self._search = search_use_case
         self._fetch = fetch_use_case
+        self._archive_search = archive_search_use_case
         self._delivery_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def register(self, router: Router) -> None:
@@ -60,12 +63,21 @@ class YouTubeHandlers:
         router.message(F.text.func(lambda text: extract_youtube_query(text) is not None))(
             self.handle_search
         )
+        router.message(F.text.func(lambda text: (text or "").strip() == "بحث"))(
+            self.handle_bare_archive_trigger
+        )
+        router.message(F.text.func(lambda text: extract_archive_query(text) is not None))(
+            self.handle_archive_search
+        )
         router.callback_query(F.data.startswith(CALLBACK_CANCEL_PREFIX))(self.handle_cancel)
         router.callback_query(F.data.startswith(CALLBACK_DOWNLOAD_PREFIX))(self.handle_download)
 
     async def handle_bare_trigger(self, message: Message) -> None:
         """Respond playfully when the user sends only 'يوت' without a search term."""
         await message.reply("يوت شو !")
+
+    async def handle_bare_archive_trigger(self, message: Message) -> None:
+        await message.reply("اكتب: بحث اسم الأغنية أو الفنان 🎵")
 
     async def handle_search(self, message: Message) -> None:
         """Find up to three tracks and render their inline selection buttons."""
@@ -80,14 +92,24 @@ class YouTubeHandlers:
             await self._deliver_with_lock(status_msg, video_id, started, already_waiting=True)
             return
 
+        await self._render_search(message, query, self._search, "يوتيوب")
+
+    async def handle_archive_search(self, message: Message) -> None:
+        query = extract_archive_query(message.text)
+        if query and self._archive_search is not None:
+            await self._render_search(message, query, self._archive_search, "الأرشيف")
+
+    async def _render_search(
+        self, message: Message, query: str, search: SearchTracksUseCase, source: str
+    ) -> None:
         requester_id = message.from_user.id if message.from_user else 0
         status_msg = await message.reply("جاري البحث... 🔍")
 
         try:
-            tracks = await self._search.execute(query, limit=3)
+            tracks = await search.execute(query, limit=3)
         except YouTubeError:
             with contextlib.suppress(TelegramBadRequest):
-                await status_msg.edit_text("تعذّر البحث في يوتيوب حالياً، حاول مرة أخرى لاحقاً ❌.")
+                await status_msg.edit_text(f"تعذّر البحث في {source} حالياً، حاول مرة أخرى لاحقاً ❌.")
             return
 
         if not tracks:
@@ -99,7 +121,7 @@ class YouTubeHandlers:
         safe_query = html.escape(query)
         with contextlib.suppress(TelegramBadRequest):
             await status_msg.edit_text(
-                f"نتائج البحث عن: <b>{safe_query}</b>\nاختر المقطع المطلوب 🎵:",
+                f"نتائج {source} عن: <b>{safe_query}</b>\nاختر المقطع المطلوب 🎵:",
                 reply_markup=keyboard,
             )
 

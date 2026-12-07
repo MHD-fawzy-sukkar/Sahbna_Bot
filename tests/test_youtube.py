@@ -34,11 +34,12 @@ from app.modules.youtube.domain.errors import (
     VideoUnavailableError,
 )
 from app.modules.youtube.infrastructure.cache import InMemoryFileIdCache
-from app.modules.youtube.infrastructure.archive_provider import ArchiveFirstAudioProvider
+from app.modules.youtube.infrastructure.archive_provider import ArchiveAudioProvider
 from app.modules.youtube.infrastructure.cookies import CookieResolver, inspect_cookies_file
 from app.modules.youtube.infrastructure.ffmpeg import FfmpegAudioConverter
 from app.modules.youtube.infrastructure.ytdlp_provider import YtDlpAudioProvider
 from app.modules.youtube.presentation.filters import (
+    extract_archive_query,
     extract_youtube_query,
     extract_youtube_video_id,
     is_bare_youtube_trigger,
@@ -59,6 +60,9 @@ class TestDomainAndPresentationHelpers(unittest.TestCase):
         self.assertIsNone(extract_youtube_query("يوت"))
         self.assertIsNone(extract_youtube_query("مرحبا يوت اغنية"))
         self.assertIsNone(extract_youtube_query(None))
+        self.assertIsNone(extract_youtube_query("بحث انت عمري"))
+        self.assertEqual(extract_archive_query("  بحث انت عمري  "), "انت عمري")
+        self.assertIsNone(extract_archive_query("يوت انت عمري"))
 
     def test_bare_youtube_trigger(self) -> None:
         self.assertTrue(is_bare_youtube_trigger("يوت"))
@@ -129,9 +133,9 @@ class TestDomainAndPresentationHelpers(unittest.TestCase):
 
 
 class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
-    async def test_archive_search_resolves_arabic_and_falls_back_to_youtube(self) -> None:
+    async def test_archive_search_resolves_arabic_and_uses_live_archive_for_unknown_titles(self) -> None:
         youtube = MagicMock(search=AsyncMock(return_value=[]))
-        provider = ArchiveFirstAudioProvider(youtube)
+        provider = ArchiveAudioProvider(youtube)
         archive_results = await provider.search("رَمْل المَايَة")
         youtube.search.assert_not_awaited()
         self.assertTrue(archive_results)
@@ -146,16 +150,14 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload.video_id, archive_results[0].video_id)
         self.assertEqual(payload.requester_id, 42)
 
-        await provider.search("عنوان غير موجود بالفهرس")
-        await provider.search("يوتيوب رمل الماية")
-        self.assertEqual(
-            [call.args for call in youtube.search.await_args_list],
-            [("عنوان غير موجود بالفهرس", 3), ("رمل الماية", 3)],
-        )
+        with patch.object(provider, "_search_online", return_value=[]) as online:
+            self.assertEqual(await provider.search("قارئة الفنجان"), [])
+            online.assert_awaited_once_with("قارئة الفنجان", {"قارئه", "الفنجان"}, 3)
+        youtube.search.assert_not_awaited()
 
     async def test_classic_titles_match_the_specific_recordings(self) -> None:
         youtube = MagicMock(search=AsyncMock(return_value=[]))
-        provider = ArchiveFirstAudioProvider(youtube)
+        provider = ArchiveAudioProvider(youtube)
         long_version = (await provider.search("انت عمري ام كلثوم ساعة"))[0]
         self.assertEqual((long_version.uploader, long_version.duration_seconds), ("أم كلثوم", 3630))
         self.assertIn("المغرب 1968", long_version.title)
@@ -169,6 +171,27 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
         fairuz = (await provider.search("سالوني الناس فيروز"))[0]
         self.assertEqual((fairuz.uploader, fairuz.duration_seconds), ("فيروز", 210))
         youtube.search.assert_not_awaited()
+
+    async def test_online_archive_links_to_oversize_recording(self) -> None:
+        provider = ArchiveAudioProvider(MagicMock())
+        response = AsyncMock()
+        response.raise_for_status = MagicMock()
+        response.json.return_value = {
+            "metadata": {"title": "عبد الحليم حافظ — قارئة الفنجان", "creator": "عبد الحليم حافظ"},
+            "files": [{"name": "Kariat Al Fengan.mp3", "size": "104000000", "length": "2604.83"}],
+        }
+        with patch("app.modules.youtube.infrastructure.archive_provider.aiohttp.ClientSession") as client:
+            session = client.return_value.__aenter__.return_value
+            session.get = MagicMock()
+            session.get.return_value.__aenter__.return_value = response
+            with patch.object(provider, "_search_items", return_value=["archive-item"]):
+                [track] = await provider.search("قارئة الفنجان عبد الحليم حافظ")
+
+        self.assertEqual(track.duration_seconds, 2605)
+        button = build_results_keyboard([track], requester_id=42).inline_keyboard[0][0]
+        self.assertEqual(button.url, "https://archive.org/details/archive-item")
+        self.assertIsNone(button.callback_data)
+        self.assertIsNone(provider.get_remote_audio(track.video_id))
 
     def test_mp4_audio_is_remuxed_without_encoding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -396,12 +419,14 @@ class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.mock_provider = MagicMock()
         self.mock_provider.search = AsyncMock()
+        self.archive_provider = MagicMock(search=AsyncMock())
         self.mock_provider.download_audio = AsyncMock()
         self.mock_provider.cleanup = MagicMock(side_effect=YtDlpAudioProvider().cleanup)
         self.cache = InMemoryFileIdCache(max_entries=10)
         self.handlers = YouTubeHandlers(
             search_use_case=SearchTracksUseCase(self.mock_provider),
             fetch_use_case=FetchAudioUseCase(self.mock_provider, self.cache),
+            archive_search_use_case=SearchTracksUseCase(self.archive_provider),
         )
 
     async def test_bare_trigger_replies_prompt(self) -> None:
@@ -426,9 +451,24 @@ class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
         ]
 
         await self.handlers.handle_search(msg)
+        self.archive_provider.search.assert_not_awaited()
         msg.reply.assert_awaited_once_with("جاري البحث... 🔍")
         status_msg.edit_text.assert_awaited_once()
         self.assertIsNotNone(status_msg.edit_text.await_args.kwargs["reply_markup"])
+
+    async def test_archive_command_searches_only_archive(self) -> None:
+        status = MagicMock(spec=Message, edit_text=AsyncMock())
+        message = MagicMock(spec=Message, text="بحث أنت عمري", reply=AsyncMock(return_value=status))
+        message.from_user = MagicMock(spec=User, id=42)
+        self.archive_provider.search.return_value = [
+            YouTubeTrack("ar_0123456789abcdef", "أنت عمري", 3630, source="archive")
+        ]
+
+        await self.handlers.handle_archive_search(message)
+
+        self.archive_provider.search.assert_awaited_once_with("أنت عمري", limit=3)
+        self.mock_provider.search.assert_not_awaited()
+        self.assertIn("نتائج الأرشيف", status.edit_text.await_args.args[0])
 
     async def test_direct_link_reuses_a_cached_file_without_search(self) -> None:
         self.cache.set("Vj35pfKvF08", "CACHED_ID")
