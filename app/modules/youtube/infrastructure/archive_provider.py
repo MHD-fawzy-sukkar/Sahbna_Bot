@@ -101,10 +101,10 @@ class ArchiveRecording:
 
 
 class ArchiveAudioProvider:
-    """Search local and live Archive metadata, with shared audio delivery for YouTube IDs."""
+    """Search local and live Archive metadata and route other sources for delivery."""
 
-    def __init__(self, youtube: AudioProviderPort, index_path: Path = _INDEX_PATH) -> None:
-        self._youtube = youtube
+    def __init__(self, alternate_provider: AudioProviderPort, index_path: Path = _INDEX_PATH) -> None:
+        self._alternate_provider = alternate_provider
         self._records: dict[str, ArchiveRecording] = {}
         self._online_records: OrderedDict[str, ArchiveRecording] = OrderedDict()
         self._metadata_requests = asyncio.Semaphore(8)
@@ -273,7 +273,7 @@ class ArchiveAudioProvider:
 
     async def download_audio(self, video_id: str) -> AudioAsset:
         if not video_id.startswith("ar_"):
-            return await self._youtube.download_audio(video_id)
+            return await self._alternate_provider.download_audio(video_id)
         recording = self._records.get(video_id) or self._online_records.get(video_id)
         if recording is None:
             raise VideoUnavailableError("Archive recording is no longer indexed.")
@@ -332,4 +332,4 @@ class ArchiveAudioProvider:
         raise DownloadFailedError("Archive MP3 exceeded the redirect limit.")
 
     def cleanup(self, temp_dir: Path | None) -> None:
-        self._youtube.cleanup(temp_dir)
+        self._alternate_provider.cleanup(temp_dir)

@@ -8,6 +8,7 @@ from pathlib import Path
 
 VIDEO_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
 ARCHIVE_TRACK_ID_PATTERN = re.compile(r"^ar_[a-f0-9]{16}$")
+JAMENDO_TRACK_ID_PATTERN = re.compile(r"^jm_[0-9]{1,12}$")
 MAX_TELEGRAM_AUDIO_BYTES = 49_000_000  # Safe margin under Telegram Bot API's 50 MB limit
 
 
@@ -70,7 +71,11 @@ def is_valid_video_id(video_id: str) -> bool:
 
 
 def is_valid_track_id(track_id: str) -> bool:
-    return is_valid_video_id(track_id) or bool(ARCHIVE_TRACK_ID_PATTERN.fullmatch(track_id))
+    return bool(
+        VIDEO_ID_PATTERN.fullmatch(track_id)
+        or ARCHIVE_TRACK_ID_PATTERN.fullmatch(track_id)
+        or JAMENDO_TRACK_ID_PATTERN.fullmatch(track_id)
+    )
 
 
 def format_duration(seconds: int | float | None) -> str:

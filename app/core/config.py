@@ -39,9 +39,9 @@ class Settings(BaseSettings):
         default="INFO",
         description="Minimum log severity level.",
     )
-    yt_cookies_path: str | None = Field(
+    jamendo_client_id: SecretStr | None = Field(
         default=None,
-        description="Optional path to a Netscape cookies.txt file for yt-dlp.",
+        description="Optional Jamendo developer client ID.",
     )
     database_url: SecretStr | None = Field(
         default=None,

@@ -38,6 +38,7 @@ from app.modules.youtube.infrastructure.cache import InMemoryFileIdCache
 from app.modules.youtube.infrastructure.archive_provider import ArchiveAudioProvider
 from app.modules.youtube.infrastructure.cookies import CookieResolver, inspect_cookies_file
 from app.modules.youtube.infrastructure.ffmpeg import FfmpegAudioConverter
+from app.modules.youtube.infrastructure.jamendo_provider import JamendoAudioProvider
 from app.modules.youtube.infrastructure.ytdlp_provider import YtDlpAudioProvider
 from app.modules.youtube.presentation.filters import (
     extract_archive_query,
@@ -475,6 +476,40 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
             await provider.download_audio("Vj35pfKvF08")
 
 
+class TestJamendoProvider(unittest.IsolatedAsyncioTestCase):
+    async def test_search_requires_permission_license_and_matching_title(self) -> None:
+        provider = JamendoAudioProvider()
+        row = {
+            "id": "123",
+            "name": "صوت العود",
+            "artist_name": "فنان",
+            "duration": 200,
+            "audiodownload_allowed": True,
+            "audiodownload": "https://prod-1.storage.jamendo.com/download/track/123/mp31/",
+            "license_ccurl": "https://creativecommons.org/licenses/by/4.0/",
+        }
+        with patch.object(provider, "_tracks", AsyncMock(return_value=[
+            {**row, "id": "10", "audiodownload_allowed": False},
+            {**row, "id": "11", "audiodownload": "https://storage.jamendo.com.example.org/audio.mp3"},
+            {**row, "id": "12", "license_ccurl": "https://example.org/"},
+            {**row, "id": "13", "name": "Unrelated"},
+            row,
+        ])):
+            tracks = await provider.search("صوت العود")
+
+        self.assertEqual([track.video_id for track in tracks], ["jm_123"])
+        self.assertEqual(tracks[0].source, "jamendo")
+
+    async def test_download_checks_current_permission_before_fetching_audio(self) -> None:
+        provider = JamendoAudioProvider()
+        with patch.object(provider, "_tracks", AsyncMock(return_value=[{
+            "id": "123", "audiodownload_allowed": False,
+        }])), patch.object(provider, "_save_mp3", AsyncMock()) as save:
+            with self.assertRaises(VideoUnavailableError):
+                await provider.download_audio("jm_123")
+        save.assert_not_awaited()
+
+
 class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.mock_provider = MagicMock()
@@ -528,6 +563,21 @@ class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
 
         self.archive_provider.search.assert_awaited_once_with("أنت عمري", limit=3)
         self.mock_provider.search.assert_not_awaited()
+        self.assertIn("نتائج الأرشيف", status.edit_text.await_args.args[0])
+
+    async def test_music_search_falls_back_to_archive_when_jamendo_has_no_match(self) -> None:
+        status = MagicMock(spec=Message, edit_text=AsyncMock())
+        message = MagicMock(spec=Message, text="يوت أنت عمري", reply=AsyncMock(return_value=status))
+        message.from_user = MagicMock(spec=User, id=42)
+        self.mock_provider.search.return_value = []
+        self.archive_provider.search.return_value = [
+            YouTubeTrack("ar_0123456789abcdef", "أنت عمري", 3630, source="archive")
+        ]
+
+        await self.handlers.handle_search(message)
+
+        self.mock_provider.search.assert_awaited_once_with("أنت عمري", limit=3)
+        self.archive_provider.search.assert_awaited_once_with("أنت عمري", limit=3)
         self.assertIn("نتائج الأرشيف", status.edit_text.await_args.args[0])
 
     async def test_direct_link_reuses_a_cached_file_without_search(self) -> None:

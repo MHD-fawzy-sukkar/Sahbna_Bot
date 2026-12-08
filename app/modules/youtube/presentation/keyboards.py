@@ -32,7 +32,7 @@ def build_results_keyboard(
     for track in tracks[:3]:
         label = f"{truncate_title(track.title)} ({format_duration(track.duration_seconds)})"
         if track.can_download:
-            source = " · الأرشيف" if track.source == "archive" else ""
+            source = {"archive": " · الأرشيف", "jamendo": " · Jamendo"}.get(track.source, "")
             callback_data = f"{CALLBACK_DOWNLOAD_PREFIX}{track.video_id}:{requester_id}"
             button = InlineKeyboardButton(text=label + source, callback_data=callback_data)
         else:

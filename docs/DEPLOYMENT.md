@@ -29,13 +29,11 @@ Set `BOT_TOKEN` and `ENV=production` in the service's **Variables** tab. The app
 binds to `PORT` and serves `GET /health`. Check the active deployment's **Deploy
 Logs** for the startup messages and use `/ping` in Telegram to verify polling.
 
-### YouTube cookies on Railway
+### Jamendo on the experimental branch
 
-Open the `Sahbna_Bot` service under `production`, go to **Variables**, and add
-`YT_COOKIES_TXT` with the full, multiline contents of the Netscape `cookies.txt`
-file. Seal the variable, then deploy the change. The bot stages the secret in a
-private temporary file. A readable file at an explicit `YT_COOKIES_PATH` takes
-precedence. Railway only needs `YT_COOKIES_TXT` for this setup.
+Set `JAMENDO_CLIENT_ID` in local `.env` or as a sealed variable on a separate
+Railway test service, using a test bot token. With no client ID, `يوت` uses
+Internet Archive. [Jamendo developer authentication](https://developer.jamendo.com/v3.0/authentication)
 
 ### YouTube audio
 
@@ -46,10 +44,6 @@ precedence. Railway only needs `YT_COOKIES_TXT` for this setup.
   set `YT_FILE_ID_CACHE_PATH` to a writable file on an existing persistent disk,
   for example `/var/data/youtube-audio.sqlite3`. Use a separate database for each bot token.
   Without a persistent disk, the cache starts empty after a restart.
-- If yt-dlp logs `bot_blocked: true`, YouTube requested verification. Check
-  `cookies_loaded` and `has_youtube_auth_cookies` on that log entry. The latter
-  checks for the login and signing cookies in the input file. YouTube can still
-  reject a supplied session. [yt-dlp cookie export guide](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies)
 
 ---
 

@@ -20,9 +20,13 @@ Modular, production-ready Telegram bot built with **Python 3.11+**, **aiogram 3.
 
 ## Music search
 
-Send `يوت <song title>` to search YouTube, or `يوت <YouTube video link>`
-to use a specific video. Send `بحث أنت عمري ساعة`, `بحث الهوى سلطان جورج وسوف`,
-or `بحث حبيب القلب محمد عبد الوهاب` to search Internet Archive. If the curated indexes have no
+On this experimental branch, `يوت <song title>` searches Jamendo for
+downloadable Creative Commons tracks when `JAMENDO_CLIENT_ID` is configured.
+If Jamendo has no matching downloadable result or the API fails, the bot
+searches Internet Archive and labels the results accordingly. A previously
+cached YouTube link can still resend its Telegram file. Send `بحث أنت عمري ساعة`,
+`بحث الهوى سلطان جورج وسوف`, or `بحث حبيب القلب محمد عبد الوهاب` to search
+Internet Archive directly. If the curated indexes have no
 match, the bot searches Internet Archive's live audio catalog and checks the returned
 items for public MP3 files matching the title or artist. Coverage depends on the
 metadata supplied by Archive contributors.
@@ -43,15 +47,14 @@ dataset link.
 On Railway, set the service's `DATABASE_URL` to a PostgreSQL connection string for
 persistent Telegram file IDs. The bot creates `audio_cache (video_id, file_id, title)`
 on startup. The database role needs permission to create the table. After a successful
-send, a later request for the same video can resend its Telegram file ID across
-deploys without starting yt-dlp. The existing local cache handles requests when
-PostgreSQL is unavailable or unconfigured.
+send, a later request can resend its Telegram file ID across deploys. The
+local cache handles requests when PostgreSQL is unavailable or unconfigured.
+Jamendo downloads always recheck the artist's permission.
 
 Filter Railway logs by `video_id` to inspect a request. `download_sec` measures
-yt-dlp extraction and audio transfer together, `upload_sec` measures the Telegram
-send call, and `file_size_mb` shows the size in decimal megabytes. The provider
-also logs `queue_ms`, `probe_ms`, `download_ms`, and `convert_ms`. A cache hit
-reports `cached=true` and `download_sec=0.0`.
+source lookup and transfer when the bot downloads the file, `upload_sec` measures
+the Telegram send call, and `file_size_mb` shows the size in decimal megabytes.
+A cache hit reports `cached=true` and `download_sec=0.0`.
 
 ## Architecture (Feature-Based / Vertical Slice)
 
@@ -82,7 +85,7 @@ cp .env.example .env
 python -m venv .venv
 # Windows PowerShell: .venv\Scripts\Activate.ps1
 # Linux/macOS:        source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 python -m app.main
 ```
 

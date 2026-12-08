@@ -87,12 +87,15 @@ class YouTubeHandlers:
 
         video_id = extract_youtube_video_id(query)
         if video_id:
+            if await self._fetch.get_cached_file_id(video_id) is None:
+                await message.reply("تنزيل روابط يوتيوب متوقّف بهالنسخة. ابحث باسم الأغنية باستخدام يوت.")
+                return
             started = time.perf_counter()
             status_msg = await message.reply("جاري التحميل... ⏳")
             await self._deliver_with_lock(status_msg, video_id, started, already_waiting=True)
             return
 
-        await self._render_search(message, query, self._search, "يوتيوب")
+        await self._render_search(message, query, self._search, "Jamendo", self._archive_search)
 
     async def handle_archive_search(self, message: Message) -> None:
         query = extract_archive_query(message.text)
@@ -100,7 +103,8 @@ class YouTubeHandlers:
             await self._render_search(message, query, self._archive_search, "الأرشيف")
 
     async def _render_search(
-        self, message: Message, query: str, search: SearchTracksUseCase, source: str
+        self, message: Message, query: str, search: SearchTracksUseCase, source: str,
+        fallback: SearchTracksUseCase | None = None,
     ) -> None:
         requester_id = message.from_user.id if message.from_user else 0
         status_msg = await message.reply("جاري البحث... 🔍")
@@ -108,9 +112,20 @@ class YouTubeHandlers:
         try:
             tracks = await search.execute(query, limit=3)
         except YouTubeError:
-            with contextlib.suppress(TelegramBadRequest):
-                await status_msg.edit_text(f"تعذّر البحث في {source} حالياً، حاول مرة أخرى لاحقاً ❌.")
-            return
+            if fallback is None:
+                with contextlib.suppress(TelegramBadRequest):
+                    await status_msg.edit_text(f"تعذّر البحث في {source} حالياً، حاول مرة أخرى لاحقاً ❌.")
+                return
+            tracks = []
+
+        if not tracks and fallback is not None:
+            source = "الأرشيف"
+            try:
+                tracks = await fallback.execute(query, limit=3)
+            except YouTubeError:
+                with contextlib.suppress(TelegramBadRequest):
+                    await status_msg.edit_text("تعذّر البحث في الأرشيف حالياً، حاول مرة أخرى لاحقاً ❌.")
+                return
 
         if not tracks:
             with contextlib.suppress(TelegramBadRequest):

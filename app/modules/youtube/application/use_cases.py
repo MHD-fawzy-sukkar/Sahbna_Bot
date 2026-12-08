@@ -7,7 +7,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from app.modules.youtube.domain.entities import AudioAsset, RemoteAudio, YouTubeTrack, is_valid_track_id
+from app.modules.youtube.domain.entities import (
+    JAMENDO_TRACK_ID_PATTERN, AudioAsset, RemoteAudio, YouTubeTrack, is_valid_track_id,
+)
 from app.modules.youtube.domain.errors import VideoUnavailableError
 from app.modules.youtube.domain.ports import AudioProviderPort, FileIdCachePort
 
@@ -27,7 +29,7 @@ class FetchAudioResult:
 
 
 class SearchTracksUseCase:
-    """Search YouTube for matching audio tracks."""
+    """Search an audio source for matching tracks."""
 
     def __init__(self, provider: AudioProviderPort) -> None:
         self._provider = provider
@@ -58,10 +60,14 @@ class FetchAudioUseCase:
         return self._remote_audio(track_id) if self._remote_audio else None
 
     async def get_cached_file_id(self, video_id: str) -> str | None:
+        if JAMENDO_TRACK_ID_PATTERN.fullmatch(video_id):
+            return None
         return await self._cache.get(video_id)
 
     async def remember_file_id(self, video_id: str, file_id: str, title: str) -> None:
-        await self._cache.set(video_id, file_id, title)
+        # Jamendo artists can withdraw download permission between requests.
+        if not JAMENDO_TRACK_ID_PATTERN.fullmatch(video_id):
+            await self._cache.set(video_id, file_id, title)
 
     async def invalidate_cache(self, video_id: str, rejected_file_id: str) -> None:
         await self._cache.invalidate(video_id, rejected_file_id)
