@@ -228,6 +228,11 @@ class YtDlpAudioProvider:
                     attempt_opts["cookiefile"] = str(staged_cookies)
 
             started = time.perf_counter()
+            if client != "mobile":
+                logger.info(
+                    "Starting YouTube fallback extraction",
+                    extra={"video_id": video_id, "client": client, "cookies_loaded": "cookiefile" in attempt_opts},
+                )
             ydl = session.enter_context(yt_dlp.YoutubeDL(attempt_opts))
             try:
                 metadata = ydl.extract_info(url, download=False)
