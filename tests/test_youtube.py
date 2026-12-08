@@ -31,6 +31,7 @@ from app.modules.youtube.domain.entities import (
 )
 from app.modules.youtube.domain.errors import (
     BotBlockedError,
+    DownloadFailedError,
     FileTooLargeError,
     VideoUnavailableError,
 )
@@ -477,6 +478,28 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
 
 
 class TestJamendoProvider(unittest.IsolatedAsyncioTestCase):
+    async def test_download_checks_bytes_when_cdn_labels_mp3_as_html(self) -> None:
+        async def remaining():
+            yield b"audio"
+
+        response = MagicMock(status=200, content_type="text/html", content_length=15)
+        response.content.readexactly = AsyncMock(return_value=b"ID3\x04\x00\x00\x00\x00\x00\x00")
+        response.content.iter_chunked.side_effect = lambda _size: remaining()
+        url = "https://prod-1.storage.jamendo.com/download/track/123/mp31/"
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "app.modules.youtube.infrastructure.jamendo_provider.aiohttp.ClientSession"
+        ) as factory:
+            session = factory.return_value.__aenter__.return_value
+            session.get = MagicMock()
+            session.get.return_value.__aenter__.return_value = response
+            path = Path(directory) / "audio.mp3"
+            await JamendoAudioProvider._save_mp3(url, path)
+            self.assertEqual(path.read_bytes(), response.content.readexactly.return_value + b"audio")
+
+            response.content.readexactly.return_value = b"<html>oops"
+            with self.assertRaises(DownloadFailedError):
+                await JamendoAudioProvider._save_mp3(url, path)
+
     async def test_search_requires_permission_license_and_matching_title(self) -> None:
         provider = JamendoAudioProvider()
         row = {

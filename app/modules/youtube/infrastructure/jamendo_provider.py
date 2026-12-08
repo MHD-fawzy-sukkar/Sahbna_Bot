@@ -143,12 +143,19 @@ class JamendoAudioProvider:
                         if response.status in _REDIRECTS:
                             url = urljoin(url, response.headers.get("Location", ""))
                             continue
-                        if response.status != 200 or response.content_type not in {"audio/mpeg", "audio/mp3"}:
+                        if response.status != 200:
                             raise DownloadFailedError("Jamendo did not return an MP3.")
                         if (response.content_length or 0) > MAX_TELEGRAM_AUDIO_BYTES:
                             raise FileTooLargeError("Jamendo MP3 is too large for Telegram.")
-                        size = 0
+                        # Jamendo's download server can label MP3 bytes as text/html.
+                        header = await response.content.readexactly(10)
+                        has_id3 = header.startswith(b"ID3") and header[3] in {2, 3, 4} and max(header[6:10]) < 128
+                        has_mpeg_frame = header[0] == 255 and header[1] & 0xE0 == 0xE0 and header[1] & 0x06 == 0x02
+                        if not (has_id3 or has_mpeg_frame):
+                            raise DownloadFailedError("Jamendo did not return MP3 audio.")
+                        size = len(header)
                         with path.open("wb") as output:
+                            output.write(header)
                             async for chunk in response.content.iter_chunked(128 * 1024):
                                 size += len(chunk)
                                 if size > MAX_TELEGRAM_AUDIO_BYTES:
@@ -157,7 +164,7 @@ class JamendoAudioProvider:
                         if size and (response.content_length is None or size == response.content_length):
                             return
                         raise DownloadFailedError("Jamendo returned an incomplete MP3.")
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as exc:
+        except (aiohttp.ClientError, asyncio.TimeoutError, asyncio.IncompleteReadError, OSError, ValueError) as exc:
             raise DownloadFailedError("Could not retrieve the Jamendo MP3.") from exc
         raise DownloadFailedError("Jamendo exceeded the redirect limit.")
 
