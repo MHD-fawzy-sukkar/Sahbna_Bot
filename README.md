@@ -16,7 +16,7 @@ Modular, production-ready Telegram bot built with **Python 3.11+**, **aiogram 3.
 
 - [Project Context (Architecture & Quick Reference)](docs/PROJECT_CONTEXT.md)
 - [Feature Module Development Guide](docs/MODULE_GUIDE.md)
-- [Deployment & Testing Guide (Hugging Face Spaces / Render / Local)](docs/DEPLOYMENT.md)
+- [Deployment & Testing Guide (Railway / Local)](docs/DEPLOYMENT.md)
 
 ## Music search
 
@@ -40,14 +40,14 @@ under CC BY-NC 4.0. The catalog adds Arabic search aliases and shortens artist
 prefixes in display titles. Each audio message includes attribution and the
 dataset link.
 
-On Render, set the service's `DATABASE_URL` to a PostgreSQL connection string for
+On Railway, set the service's `DATABASE_URL` to a PostgreSQL connection string for
 persistent Telegram file IDs. The bot creates `audio_cache (video_id, file_id, title)`
 on startup. The database role needs permission to create the table. After a successful
 send, a later request for the same video can resend its Telegram file ID across
 deploys without starting yt-dlp. The existing local cache handles requests when
 PostgreSQL is unavailable or unconfigured.
 
-Filter Render logs by `video_id` to inspect a request. `download_sec` measures
+Filter Railway logs by `video_id` to inspect a request. `download_sec` measures
 yt-dlp extraction and audio transfer together, `upload_sec` measures the Telegram
 send call, and `file_size_mb` shows the size in decimal megabytes. The provider
 also logs `queue_ms`, `probe_ms`, `download_ms`, and `convert_ms`. A cache hit

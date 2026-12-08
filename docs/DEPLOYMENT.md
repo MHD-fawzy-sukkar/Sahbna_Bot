@@ -18,35 +18,24 @@
    - **Telegram:** Open your bot in Telegram and send `/start` and `/ping`.
 4. Stop cleanly with `Ctrl+C` (triggers graceful shutdown for both polling and `aiohttp`).
 
-> **Important:** Stop the local bot before running it on Hugging Face Spaces or Render. Running two polling instances with the same `BOT_TOKEN` causes Telegram `TelegramConflictError`.
+> **Important:** Run one polling instance per `BOT_TOKEN`. Starting a local instance with the production token while Railway is polling causes Telegram `TelegramConflictError`.
 
 ---
 
-## 2. Production Deployment
+## 2. Production Deployment on Railway
+
+The `Sahbna_Bot` service in `production` builds from the repository Dockerfile.
+Set `BOT_TOKEN` and `ENV=production` in the service's **Variables** tab. The app
+binds to `PORT` and serves `GET /health`. Check the active deployment's **Deploy
+Logs** for the startup messages and use `/ping` in Telegram to verify polling.
 
 ### YouTube cookies on Railway
 
 Open the `Sahbna_Bot` service under `production`, go to **Variables**, and add
 `YT_COOKIES_TXT` with the full, multiline contents of the Netscape `cookies.txt`
 file. Seal the variable, then deploy the change. The bot stages the secret in a
-private temporary file. An explicit `YT_COOKIES_PATH` takes precedence.
-
-### Render deployment reference
-
-The suspended Render service used the following configuration:
-- **Live URL:** `https://sahbna-bot.onrender.com`
-- **Health Endpoint:** `https://sahbna-bot.onrender.com/health` (`200 OK` JSON)
-- **Auto-Deploy:** Connected directly to `MHD-fawzy-sukkar/Sahbna_Bot` (`main` branch). Every `git push origin main` automatically rebuilds the `Dockerfile` and redeploys.
-- **Keep-Alive:** Configured on `cron-job.org` to send a `GET` ping every 10 minutes so the Free tier does not spin down after 15 minutes of inactivity.
-
-### Render Configuration Reference
-
-- **Runtime:** Docker (auto-detects `Dockerfile`)
-- **Environment Variables:**
-  - `BOT_TOKEN` = Telegram bot token
-  - `ENV` = `production`
-  - (`PORT` is automatically injected by Render and read by `app/core/config.py`.)
-- **Health Check Path:** `/health`
+private temporary file. A readable file at an explicit `YT_COOKIES_PATH` takes
+precedence. Railway only needs `YT_COOKIES_TXT` for this setup.
 
 ### YouTube audio
 
@@ -57,9 +46,10 @@ The suspended Render service used the following configuration:
   set `YT_FILE_ID_CACHE_PATH` to a writable file on an existing persistent disk,
   for example `/var/data/youtube-audio.sqlite3`. Use a separate database for each bot token.
   Without a persistent disk, the cache starts empty after a restart.
-- If yt-dlp logs `bot_blocked: true`, YouTube requested verification before the
-  audio could be uploaded. Check the existing `/etc/secrets/cookies.txt` secret
-  and whether it is still accepted by YouTube.
+- If yt-dlp logs `bot_blocked: true`, YouTube requested verification. Check
+  `cookies_loaded` and `has_youtube_auth_cookies` on that log entry. The latter
+  checks for the login and signing cookies in the input file. YouTube can still
+  reject a supplied session. [yt-dlp cookie export guide](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies)
 
 ---
 

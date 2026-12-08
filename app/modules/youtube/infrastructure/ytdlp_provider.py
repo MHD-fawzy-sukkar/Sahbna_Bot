@@ -30,7 +30,7 @@ from app.modules.youtube.domain.errors import (
     FileTooLargeError,
     VideoUnavailableError,
 )
-from app.modules.youtube.infrastructure.cookies import CookieResolver
+from app.modules.youtube.infrastructure.cookies import CookieResolver, inspect_cookies_file
 from app.modules.youtube.infrastructure.ffmpeg import FfmpegAudioConverter
 
 logger = logging.getLogger(__name__)
@@ -265,6 +265,7 @@ class YtDlpAudioProvider:
         temp_dir = self._create_temp_dir()
         phase = "extract"
         started = time.perf_counter()
+        cookie_diagnostics = {}
         try:
             def check_progress(status: dict[str, Any]) -> None:
                 if cancelled.is_set():
@@ -289,6 +290,8 @@ class YtDlpAudioProvider:
             probe_sec = transfer_sec = 0.0
             with ExitStack() as session:
                 cookies = self._cookie_resolver.stage_writable_copy(temp_dir)
+                if cookies is not None:
+                    cookie_diagnostics = inspect_cookies_file(cookies)
                 for try_mobile in (True, False):
                     phase = "extract"
                     probe_started = time.perf_counter()
@@ -401,6 +404,8 @@ class YtDlpAudioProvider:
         except DownloadError as exc:
             self.cleanup(temp_dir)
             err_msg = str(exc)
+            bot_blocked = _is_bot_detection_error(err_msg)
+            has_auth_cookies = cookie_diagnostics.get("has_youtube_auth_cookies", False)
             logger.warning(
                 "yt-dlp download failed",
                 extra={
@@ -408,12 +413,17 @@ class YtDlpAudioProvider:
                     "phase": phase,
                     "queue_ms": queue_ms,
                     "elapsed_ms": int((time.perf_counter() - started) * 1000),
-                    "bot_blocked": _is_bot_detection_error(err_msg),
+                    "bot_blocked": bot_blocked,
+                    "cookies_loaded": cookie_diagnostics.get("exists", False),
+                    "has_youtube_auth_cookies": has_auth_cookies,
                     "error": err_msg.split("https://", 1)[0].strip(),
                 },
             )
-            if _is_bot_detection_error(err_msg):
-                raise BotBlockedError("YouTube blocked this server IP; valid cookies.txt required.") from exc
+            if bot_blocked:
+                raise BotBlockedError(
+                    "YouTube requested server verification.",
+                    has_auth_cookies=has_auth_cookies,
+                ) from exc
             raise DownloadFailedError("Failed to download audio from YouTube.") from exc
         except Exception:
             self.cleanup(temp_dir)

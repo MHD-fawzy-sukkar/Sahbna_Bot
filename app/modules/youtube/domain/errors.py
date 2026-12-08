@@ -16,7 +16,11 @@ class VideoUnavailableError(YouTubeError):
 
 
 class BotBlockedError(YouTubeError):
-    """Raised when YouTube flags the server IP and requires valid cookies."""
+    """Raised when YouTube requests verification during download."""
+
+    def __init__(self, message: str, *, has_auth_cookies: bool = False) -> None:
+        super().__init__(message)
+        self.has_auth_cookies = has_auth_cookies
 
 
 class DownloadFailedError(YouTubeError):

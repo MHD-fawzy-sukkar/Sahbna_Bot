@@ -304,10 +304,12 @@ class YouTubeHandlers:
                 await status_msg.edit_text(
                     "عذراً، هذا التسجيل غير متاح للتحميل ❌."
                 )
-        except BotBlockedError:
+        except BotBlockedError as exc:
             with contextlib.suppress(TelegramBadRequest):
                 await status_msg.edit_text(
-                    "يوتيوب طلب تأكيد من السيرفر 🔒 — يحتاج مسؤول البوت لإضافة أو تحديث ملف cookies.txt."
+                    "يوتيوب طلب تأكيد من السيرفر رغم وجود جلسة دخول 🔒."
+                    if exc.has_auth_cookies else
+                    "يوتيوب طلب تأكيد من السيرفر 🔒. يلزم ملف cookies.txt من جلسة يوتيوب مسجّلة الدخول."
                 )
         except YouTubeError:
             with contextlib.suppress(TelegramBadRequest):

@@ -1,4 +1,4 @@
-# Production Dockerfile for Hugging Face Spaces, Render, and container hosts
+# Production Dockerfile for Railway and other container hosts
 FROM python:3.11-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

@@ -10,8 +10,7 @@
 - **Health Server:** `aiohttp` (`GET /health` and `GET /` on `0.0.0.0:$PORT`, default `7860`)
 - **Config:** `pydantic-settings` (strict validation, `SecretStr` for tokens, fails fast on startup)
 - **Bot Identity:** `@Sahbna_bot` (`Sahbna`)
-- **Production Hosting:** Render (Free Docker Web Service, auto-deploy on `main` push)
-- **Live URL & Health Check:** `https://sahbna-bot.onrender.com/health` (kept awake via `cron-job.org` every 10 min)
+- **Production Hosting:** Railway (`Sahbna_Bot` service in `production`, built from the Dockerfile)
 - **GitHub Remote:** `https://github.com/MHD-fawzy-sukkar/Sahbna_Bot.git` (`main` branch)
 
 ## 2. File Map & Responsibilities
@@ -64,4 +63,4 @@ curl http://127.0.0.1:7860/health
 ## 6. Related Docs
 
 - [docs/MODULE_GUIDE.md](MODULE_GUIDE.md) — How to create a new vertical slice module.
-- [docs/DEPLOYMENT.md](DEPLOYMENT.md) — GitHub, Hugging Face Spaces, and Render deployment guide.
+- [docs/DEPLOYMENT.md](DEPLOYMENT.md) — Railway deployment and local testing.

@@ -26,7 +26,7 @@ class HealthServer:
         self._host = host
         self._port = port
         self._env = env
-        self._revision = os.getenv("RENDER_GIT_COMMIT")
+        self._revision = os.getenv("RAILWAY_GIT_COMMIT_SHA")
         self._started_at = started_at if started_at is not None else time.monotonic()
         self._runner: web.AppRunner | None = None
 

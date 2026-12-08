@@ -273,7 +273,8 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
             cookies = Path(tmp) / "cookies.txt"
             cookies.write_text(
                 "# Netscape HTTP Cookie File\n"
-                ".youtube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tdummy\n",
+                ".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tdummy\n"
+                "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tdummy\n",
                 encoding="utf-8",
             )
             diag = inspect_cookies_file(cookies)
@@ -286,7 +287,7 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
     def test_cookie_resolver_stages_multiline_railway_secret(self) -> None:
         contents = "\ufeff# Netscape HTTP Cookie File\r\n.youtube.com\tTRUE\t/\tTRUE\t0\tPREF\ttest\r\n"
         with tempfile.TemporaryDirectory() as tmp, patch.dict(
-            os.environ, {"YT_COOKIES_PATH": "", "YT_COOKIES_TXT": contents}
+            os.environ, {"YT_COOKIES_PATH": str(Path(tmp) / "missing.txt"), "YT_COOKIES_TXT": contents}
         ):
             staged = CookieResolver().stage_writable_copy(Path(tmp))
             self.assertEqual(staged, Path(tmp) / "cookies.txt")

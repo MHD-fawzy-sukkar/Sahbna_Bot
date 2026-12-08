@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     )
     yt_cookies_path: str | None = Field(
         default=None,
-        description="Optional path to a Netscape cookies.txt file for yt-dlp (e.g. /etc/secrets/cookies.txt).",
+        description="Optional path to a Netscape cookies.txt file for yt-dlp.",
     )
     database_url: SecretStr | None = Field(
         default=None,
