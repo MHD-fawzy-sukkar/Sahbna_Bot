@@ -10,4 +10,4 @@ pydantic>=2.9.0,<3.0.0
 pydantic-settings>=2.6.0,<3.0.0
 
 # YouTube Audio Extraction (with default EJS challenge solver scripts)
-yt-dlp[default]==2026.12.6
+yt-dlp[default]==2026.12.7.232651.dev0

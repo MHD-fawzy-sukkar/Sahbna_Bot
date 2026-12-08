@@ -420,7 +420,7 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(asset.temp_dir.exists())
 
-    async def test_download_tries_mobile_then_configured_cookies_then_public_player(self) -> None:
+    async def test_download_tries_public_player_before_configured_cookies(self) -> None:
         from app.modules.youtube.infrastructure import ytdlp_provider
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -433,17 +433,18 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
             mobile.process_ie_result.side_effect = DownloadError("HTTP Error 403: Forbidden")
             anonymous.__enter__.return_value = anonymous
             authenticated.__enter__.return_value = authenticated
-            authenticated.extract_info.side_effect = DownloadError("Requested format is not available")
-            anonymous.extract_info.return_value = {"is_live": True}
+            anonymous.extract_info.side_effect = DownloadError("Sign in to confirm you're not a bot")
+            authenticated.extract_info.return_value = {"is_live": True}
 
             with patch.object(
-                ytdlp_provider.yt_dlp, "YoutubeDL", side_effect=[mobile, authenticated, anonymous]
+                ytdlp_provider.yt_dlp, "YoutubeDL", side_effect=[mobile, anonymous, authenticated]
             ) as factory, self.assertRaises(VideoUnavailableError):
                 await provider.download_audio("Vj35pfKvF08")
 
             self.assertNotIn("cookiefile", factory.call_args_list[0].args[0])
-            self.assertIn("cookiefile", factory.call_args_list[1].args[0])
-            self.assertNotIn("cookiefile", factory.call_args_list[2].args[0])
+            self.assertNotIn("cookiefile", factory.call_args_list[1].args[0])
+            self.assertIn("cookiefile", factory.call_args_list[2].args[0])
+            self.assertEqual(factory.call_args_list[2].args[0]["extractor_args"]["youtube"]["player_client"], ["web"])
 
     async def test_mobile_unavailable_error_tries_default_player(self) -> None:
         mobile = MagicMock()
@@ -460,17 +461,13 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(factory.call_count, 2)
 
-    async def test_web_client_bug_preserves_the_youtube_block_error(self) -> None:
+    async def test_all_clients_blocked_reports_the_youtube_block_error(self) -> None:
         resolver = MagicMock(stage_writable_copy=MagicMock(return_value=Path("cookies.txt")))
         provider = YtDlpAudioProvider(cookie_resolver=resolver)
         def fake_client(_opts):
             ydl = MagicMock()
             ydl.__enter__.return_value = ydl
-            youtube = _opts["extractor_args"]["youtube"]
-            if youtube.get("player_client") == ["web"]:
-                ydl.extract_info.side_effect = UnboundLocalError("local variable 'new_player_ytcfg'")
-            else:
-                ydl.extract_info.side_effect = DownloadError("Sign in to confirm you're not a bot")
+            ydl.extract_info.side_effect = DownloadError("Sign in to confirm you're not a bot")
             return ydl
 
         with patch("app.modules.youtube.infrastructure.ytdlp_provider.yt_dlp.YoutubeDL",
