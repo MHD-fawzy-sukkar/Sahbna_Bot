@@ -104,41 +104,49 @@ class YouTubeHandlers:
             await self._deliver_with_lock(status_msg, video_id, started, already_waiting=True)
             return
 
-        await self._render_search(message, query, self._search, "يوتيوب")
+        await self._render_search(message, query, self._search, "youtube")
 
     async def handle_archive_search(self, message: Message) -> None:
         query = extract_archive_query(message.text)
         if query and self._archive_search is not None:
-            await self._render_search(message, query, self._archive_search, "الأرشيف")
+            await self._render_search(message, query, self._archive_search, "archive")
 
     async def handle_jamendo_search(self, message: Message) -> None:
         query = extract_jamendo_query(message.text)
         if query and self._jamendo_search is not None:
-            await self._render_search(message, query, self._jamendo_search, "Jamendo")
+            await self._render_search(message, query, self._jamendo_search, "jamendo")
 
     async def _render_search(
         self, message: Message, query: str, search: SearchTracksUseCase, source: str,
     ) -> None:
+        source_label = {"youtube": "يوتيوب", "archive": "الأرشيف", "jamendo": "Jamendo"}[source]
         requester_id = message.from_user.id if message.from_user else 0
         status_msg = await message.reply("جاري البحث... 🔍")
 
+        search_started = time.perf_counter()
         try:
             tracks = await search.execute(query, limit=3)
-        except YouTubeError:
+        except YouTubeError as exc:
+            logger.warning("Music search failed", extra={"source": source, "error": str(exc)})
             with contextlib.suppress(TelegramBadRequest):
-                await status_msg.edit_text(f"تعذّر البحث في {source} حالياً، حاول مرة أخرى لاحقاً ❌.")
+                await status_msg.edit_text(f"تعذّر البحث في {source_label} حالياً، حاول مرة أخرى لاحقاً ❌.")
             return
 
+        logger.info(
+            "Music search completed",
+            extra={"source": source, "result_count": len(tracks),
+                   "search_ms": round((time.perf_counter() - search_started) * 1000)},
+        )
         if not tracks:
             with contextlib.suppress(TelegramBadRequest):
-                await status_msg.edit_text("لم أجد نتائج مطابقة لبحثك ❌.")
+                await status_msg.edit_text(f"ما لقيت تسجيل مطابق وقابل للإرسال من {source_label}.")
             return
 
         keyboard = build_results_keyboard(tracks, requester_id=requester_id)
         safe_query = html.escape(query)
         with contextlib.suppress(TelegramBadRequest):
             await status_msg.edit_text(
-                f"نتائج {source} عن: <b>{safe_query}</b>\nاختر المقطع المطلوب 🎵:",
+                f"نتائج {source_label} عن: <b>{safe_query}</b>\nاختر المقطع المطلوب 🎵:",
                 reply_markup=keyboard,
             )
 

@@ -25,6 +25,7 @@ from app.modules.youtube.infrastructure.archive_provider import _words
 _TRACKS_URL = "https://api.jamendo.com/v3.0/tracks/"
 _DOWNLOAD_HOSTS = {"mp3d.jamendo.com", "storage.jamendo.com"}
 _REDIRECTS = {301, 302, 303, 307, 308}
+_INSTRUMENT_SEARCH_ALIASES = {"عود": "Oud"}
 _LICENSE_URL = re.compile(
     r"https?://creativecommons\.org/(?:licenses/(?:by|by-sa|by-nd|by-nc|by-nc-sa|by-nc-nd)|"
     r"publicdomain/zero)/[0-9.]+(?:/[a-z-]+)?/?"
@@ -52,7 +53,7 @@ class JamendoAudioProvider:
 
     async def _tracks(self, **params: str) -> list[dict]:
         if not self._client_id:
-            return []
+            raise DownloadFailedError("Jamendo client ID is not configured.")
         try:
             timeout = aiohttp.ClientTimeout(total=5, sock_connect=3)
             async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -101,16 +102,23 @@ class JamendoAudioProvider:
         )
 
     async def search(self, query: str, limit: int = 3) -> list[YouTubeTrack]:
-        if len(query) > 160 or limit < 1 or not (wanted := set(_words(query))):
+        words = _words(query)
+        if len(query) > 160 or limit < 1 or not words:
             return []
-        tracks = []
-        for row in await self._tracks(search=query, type="single albumtrack", limit="20"):
-            track = self._track(row)
-            if track and wanted.issubset(_words(f"{track.title} {track.uploader}")):
-                tracks.append(track)
-                if len(tracks) == limit:
-                    break
-        return tracks
+
+        alias = _INSTRUMENT_SEARCH_ALIASES.get(" ".join(words))
+        fallback = ("search", alias) if alias else ("namesearch", query)
+        for field, term in (("search", query), fallback):
+            wanted = set(_words(term))
+            rows = await self._tracks(**{field: term}, type="single albumtrack", limit="35")
+            matches = {}
+            for row in rows:
+                track = self._track(row)
+                if track and wanted.issubset(_words(f"{track.title} {track.uploader}")):
+                    matches.setdefault(track.video_id, track)
+            if matches:
+                return list(matches.values())[:limit]
+        return []
 
     async def download_audio(self, track_id: str) -> AudioAsset:
         if not JAMENDO_TRACK_ID_PATTERN.fullmatch(track_id):

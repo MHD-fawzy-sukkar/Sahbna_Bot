@@ -11,6 +11,7 @@ import tempfile
 import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -35,6 +36,7 @@ _TELEGRAM_URL_AUDIO_LIMIT = 20_000_000
 _ARCHIVE_ITEM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 _MAX_SEARCH_ITEMS = 8
 _MAX_ONLINE_RECORDINGS = 512
+_CHAPTER_TITLE = re.compile(r"^(?:\d+\s*[-.:–]?\s*)?باب\s*[:：]")
 
 
 def _words(text: str, *, normalize_arabic: bool = True) -> list[str]:
@@ -156,7 +158,6 @@ class ArchiveAudioProvider:
         if len(query) > 160 or len(query_words) > 12:
             return []
 
-        phrase = " ".join(query_words)
         terms = []
         title_terms = []
         for word in dict.fromkeys(_words(query, normalize_arabic=False)):
@@ -182,11 +183,12 @@ class ArchiveAudioProvider:
             )
             if all(isinstance(result, Exception) for result in results):
                 raise ArchiveSearchError("Internet Archive search is unavailable.") from results[0]
+            successful_lists = [result for result in results if isinstance(result, list)]
             identifiers = list(dict.fromkeys(
-                identifier for result in results if isinstance(result, list) for identifier in result
+                identifier for group in zip_longest(*successful_lists) for identifier in group if identifier
             ))[:_MAX_SEARCH_ITEMS]
             items = await asyncio.gather(
-                *(self._read_item(session, identifier, phrase) for identifier in identifiers),
+                *(self._read_item(session, identifier, query_words) for identifier in identifiers),
                 return_exceptions=True,
             )
 
@@ -221,7 +223,7 @@ class ArchiveAudioProvider:
         ]
 
     async def _read_item(
-        self, session: aiohttp.ClientSession, identifier: str, phrase: str
+        self, session: aiohttp.ClientSession, identifier: str, query_words: list[str]
     ) -> list[tuple[int, ArchiveRecording]]:
         async with self._metadata_requests:
             async with session.get(f"{_ARCHIVE_ORIGIN}/metadata/{identifier}", allow_redirects=False) as response:
@@ -253,20 +255,28 @@ class ArchiveAudioProvider:
             file.get("original") or file.get("name") for file in item.get("files", [])
             if _text(file.get("name")).lower().endswith(".mp3")
         })
+        phrase = " ".join(query_words)
+        splits = [(" ".join(query_words[:index]), " ".join(query_words[index:]))
+                  for index in range(1, len(query_words))]
         matches = {}
         for file, name, size in files:
             display_title = _text(file.get("title"))
             stem = Path(name).stem
+            if _CHAPTER_TITLE.match(display_title or stem) or _CHAPTER_TITLE.match(item_title):
+                continue
             artist = _text(file.get("artist")) or item_artist
             titles = (display_title, stem, item_title if track_count == 1 else "")
             if any(_contains_phrase(title, phrase) for title in titles):
                 rank = 2
             elif any(
-                _contains_phrase(f"{title} {artist}", phrase)
-                or _contains_phrase(f"{artist} {title}", phrase)
+                (_contains_phrase(title, first) and _contains_phrase(artist, last))
+                or (_contains_phrase(artist, first) and _contains_phrase(title, last))
                 for title in titles
+                for first, last in splits
             ):
                 rank = 1
+            elif _contains_phrase(artist, phrase):
+                rank = 0
             else:
                 continue
             title = display_title or (item_title if track_count == 1 else stem) or stem

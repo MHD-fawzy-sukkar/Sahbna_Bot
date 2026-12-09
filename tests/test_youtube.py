@@ -183,6 +183,7 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
             "metadata": {"title": "تسجيلات متنوعة"},
             "files": [
                 {"name": "lecture.mp3", "title": "في صباح يوم الجمعة وليلة السبت", "size": "1000000"},
+                {"name": "chapter.mp3", "title": "84 باب: فضل من صلى في يوم وليلة", "size": "1000000"},
                 {"name": "original.mp3", "title": "في يوم وليلة", "size": "137710234"},
                 {"name": "copy.mp3", "original": "original.mp3", "title": "في يوم وليلة",
                  "size": "9000000", "length": "3442"},
@@ -200,6 +201,21 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(button.url)
         self.assertEqual(parse_download_callback(button.callback_data).video_id, track.video_id)
         self.assertTrue(provider.get_remote_audio(track.video_id).url.endswith("/copy.mp3"))
+
+    async def test_archive_compares_song_and_artist_as_separate_phrases(self) -> None:
+        provider = ArchiveAudioProvider(MagicMock())
+        response = AsyncMock()
+        response.raise_for_status = MagicMock()
+        response.json.return_value = {
+            "metadata": {"creator": "وردة الجزائرية"},
+            "files": [{"name": "concert.mp3", "title": "في يوم وليلة تسجيل الحفلة", "size": "9000000"}],
+        }
+        session = MagicMock()
+        session.get.return_value.__aenter__.return_value = response
+        [(rank, track)] = await provider._read_item(session, "archive-item", ["في", "يوم", "وليله", "ورده"])
+
+        self.assertEqual(rank, 1)
+        self.assertEqual(track.filename, "concert.mp3")
 
     def test_mp4_audio_is_remuxed_without_encoding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -527,6 +543,22 @@ class TestJamendoProvider(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([track.video_id for track in tracks], ["jm_123"])
         self.assertEqual(tracks[0].source, "jamendo")
+
+    async def test_arabic_instrument_alias_keeps_only_matching_downloads(self) -> None:
+        provider = JamendoAudioProvider()
+        row = {
+            "id": "123", "name": "Arabic Oud", "artist_name": "TimTaj",
+            "audiodownload_allowed": True,
+            "audiodownload": "https://prod-1.storage.jamendo.com/download/track/123/mp31/",
+            "license_ccurl": "https://creativecommons.org/licenses/by/4.0/",
+        }
+        with patch.object(provider, "_tracks", AsyncMock(side_effect=[[], [row, row]])) as tracks:
+            self.assertEqual([track.title for track in await provider.search("عود")], ["Arabic Oud"])
+        self.assertEqual([call.kwargs["search"] for call in tracks.await_args_list], ["عود", "Oud"])
+
+    async def test_missing_jamendo_client_id_reports_a_search_failure(self) -> None:
+        with self.assertRaisesRegex(DownloadFailedError, "client ID is not configured"):
+            await JamendoAudioProvider().search("Arabic Trap")
 
     async def test_download_checks_current_permission_before_fetching_audio(self) -> None:
         provider = JamendoAudioProvider()
