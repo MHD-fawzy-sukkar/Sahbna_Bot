@@ -1,4 +1,1 @@
 -r requirements.txt
-
-# Legacy YouTube adapter tests retained for comparison on the experimental branch.
-yt-dlp[default]==2026.12.7.232651.dev0

@@ -79,5 +79,6 @@ async def handle_help(message: Message) -> None:
         "• /help — عرض هذه القائمة\n\n"
         "<b>الميزات:</b>\n"
         "• اكتب <code>يوت اسم الأغنية</code> أو <code>يوت رابط الفيديو</code> ليوتيوب 🎵\n"
-        "• اكتب <code>بحث اسم الأغنية</code> للبحث في Internet Archive 🎵"
+        "• اكتب <code>بحث اسم الأغنية</code> للبحث في Internet Archive 🎵\n"
+        "• اكتب <code>جيم اسم الأغنية</code> للبحث في Jamendo 🎵"
     )

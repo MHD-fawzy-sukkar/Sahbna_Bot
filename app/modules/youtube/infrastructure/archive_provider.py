@@ -45,6 +45,10 @@ def _words(text: str, *, normalize_arabic: bool = True) -> list[str]:
     return re.findall(r"[^\W_]+", plain.translate(_ARABIC_VARIANTS) if normalize_arabic else plain)
 
 
+def _contains_phrase(text: str, phrase: str) -> bool:
+    return f" {phrase} " in f" {' '.join(_words(text))} "
+
+
 def _text(value: object) -> str:
     if isinstance(value, str):
         return value.strip()
@@ -133,25 +137,26 @@ class ArchiveAudioProvider:
         matches = [
             (len(wanted.intersection(title)), recording)
             for recording, title, searchable in self._index
-            if wanted.issubset(searchable)
+            if wanted.issubset(searchable) and recording.size <= MAX_TELEGRAM_AUDIO_BYTES
         ]
         matches.sort(key=lambda hit: (-hit[0], -hit[1].priority, hit[1].size))
         recordings = [recording for _, recording in matches[:limit]]
         if not recordings:
-            recordings = await self._search_online(query, wanted, limit)
+            recordings = await self._search_online(query, query_words, limit)
 
         return [
             YouTubeTrack(
                 recording.track_id, recording.title, recording.duration, recording.artist,
                 source="archive", source_url=recording.item_url,
-                can_download=recording.size <= MAX_TELEGRAM_AUDIO_BYTES,
             )
             for recording in recordings
         ]
 
-    async def _search_online(self, query: str, wanted: set[str], limit: int) -> list[ArchiveRecording]:
-        if len(query) > 160 or len(wanted) > 12:
+    async def _search_online(self, query: str, query_words: list[str], limit: int) -> list[ArchiveRecording]:
+        if len(query) > 160 or len(query_words) > 12:
             return []
+
+        phrase = " ".join(query_words)
         terms = []
         title_terms = []
         for word in dict.fromkeys(_words(query, normalize_arabic=False)):
@@ -171,7 +176,7 @@ class ArchiveAudioProvider:
         timeout = aiohttp.ClientTimeout(total=4, sock_connect=2, sock_read=3)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             results = await asyncio.gather(
-                self._search_items(session, title_terms, limit),
+                self._search_items(session, title_terms, _MAX_SEARCH_ITEMS),
                 self._search_items(session, terms, _MAX_SEARCH_ITEMS),
                 return_exceptions=True,
             )
@@ -181,7 +186,7 @@ class ArchiveAudioProvider:
                 identifier for result in results if isinstance(result, list) for identifier in result
             ))[:_MAX_SEARCH_ITEMS]
             items = await asyncio.gather(
-                *(self._read_item(session, identifier, wanted) for identifier in identifiers),
+                *(self._read_item(session, identifier, phrase) for identifier in identifiers),
                 return_exceptions=True,
             )
 
@@ -216,7 +221,7 @@ class ArchiveAudioProvider:
         ]
 
     async def _read_item(
-        self, session: aiohttp.ClientSession, identifier: str, wanted: set[str]
+        self, session: aiohttp.ClientSession, identifier: str, phrase: str
     ) -> list[tuple[int, ArchiveRecording]]:
         async with self._metadata_requests:
             async with session.get(f"{_ARCHIVE_ORIGIN}/metadata/{identifier}", allow_redirects=False) as response:
@@ -238,30 +243,40 @@ class ArchiveAudioProvider:
                 size = int(file.get("size", 0))
             except (TypeError, ValueError):
                 continue
-            if size > 0:
+            if 0 < size <= MAX_TELEGRAM_AUDIO_BYTES:
                 files.append((file, name, size))
 
         # An original MP3 and its bitrate variants are one recording.
-        originals = {name for file, name, size in files
-                     if not file.get("original") and size <= MAX_TELEGRAM_AUDIO_BYTES}
+        originals = {name for file, name, _ in files if not file.get("original")}
         files = [(file, name, size) for file, name, size in files if file.get("original") not in originals]
-        track_count = len({file.get("original") or name for file, name, _ in files})
+        track_count = len({
+            file.get("original") or file.get("name") for file in item.get("files", [])
+            if _text(file.get("name")).lower().endswith(".mp3")
+        })
         matches = {}
         for file, name, size in files:
             display_title = _text(file.get("title"))
             stem = Path(name).stem
             artist = _text(file.get("artist")) or item_artist
-            title_words = set(_words(" ".join((display_title, stem, item_title if track_count == 1 else ""))))
-            if not wanted <= title_words.union(_words(artist)):
+            titles = (display_title, stem, item_title if track_count == 1 else "")
+            if any(_contains_phrase(title, phrase) for title in titles):
+                rank = 2
+            elif any(
+                _contains_phrase(f"{title} {artist}", phrase)
+                or _contains_phrase(f"{artist} {title}", phrase)
+                for title in titles
+            ):
+                rank = 1
+            else:
                 continue
             title = display_title or (item_title if track_count == 1 else stem) or stem
             recording = ArchiveRecording(
                 identifier, name, title[:180], artist[:120], _duration(file.get("length")),
                 size, (), "Internet Archive", 0,
             )
-            hit = (len(wanted & title_words), recording)
+            hit = (rank, recording)
             key = file.get("original") or name
-            if key not in matches or size < matches[key][1].size:
+            if key not in matches or (rank, -size) > (matches[key][0], -matches[key][1].size):
                 matches[key] = hit
         return list(matches.values())
 

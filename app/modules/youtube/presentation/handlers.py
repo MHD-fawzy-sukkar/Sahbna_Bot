@@ -26,6 +26,7 @@ from app.modules.youtube.domain.errors import (
 )
 from app.modules.youtube.presentation.filters import (
     extract_archive_query,
+    extract_jamendo_query,
     extract_youtube_query,
     extract_youtube_video_id,
     is_bare_youtube_trigger,
@@ -51,10 +52,12 @@ class YouTubeHandlers:
         search_use_case: SearchTracksUseCase,
         fetch_use_case: FetchAudioUseCase,
         archive_search_use_case: SearchTracksUseCase | None = None,
+        jamendo_search_use_case: SearchTracksUseCase | None = None,
     ) -> None:
         self._search = search_use_case
         self._fetch = fetch_use_case
         self._archive_search = archive_search_use_case
+        self._jamendo_search = jamendo_search_use_case
         self._delivery_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def register(self, router: Router) -> None:
@@ -69,6 +72,12 @@ class YouTubeHandlers:
         router.message(F.text.func(lambda text: extract_archive_query(text) is not None))(
             self.handle_archive_search
         )
+        router.message(F.text.func(lambda text: (text or "").strip() == "جيم"))(
+            self.handle_bare_jamendo_trigger
+        )
+        router.message(F.text.func(lambda text: extract_jamendo_query(text) is not None))(
+            self.handle_jamendo_search
+        )
         router.callback_query(F.data.startswith(CALLBACK_CANCEL_PREFIX))(self.handle_cancel)
         router.callback_query(F.data.startswith(CALLBACK_DOWNLOAD_PREFIX))(self.handle_download)
 
@@ -79,6 +88,9 @@ class YouTubeHandlers:
     async def handle_bare_archive_trigger(self, message: Message) -> None:
         await message.reply("اكتب: بحث اسم الأغنية أو الفنان 🎵")
 
+    async def handle_bare_jamendo_trigger(self, message: Message) -> None:
+        await message.reply("اكتب: جيم اسم الأغنية أو الفنان 🎵")
+
     async def handle_search(self, message: Message) -> None:
         """Find up to three tracks and render their inline selection buttons."""
         query = extract_youtube_query(message.text)
@@ -87,24 +99,25 @@ class YouTubeHandlers:
 
         video_id = extract_youtube_video_id(query)
         if video_id:
-            if await self._fetch.get_cached_file_id(video_id) is None:
-                await message.reply("تنزيل روابط يوتيوب متوقّف بهالنسخة. ابحث باسم الأغنية باستخدام يوت.")
-                return
             started = time.perf_counter()
             status_msg = await message.reply("جاري التحميل... ⏳")
             await self._deliver_with_lock(status_msg, video_id, started, already_waiting=True)
             return
 
-        await self._render_search(message, query, self._search, "Jamendo", self._archive_search)
+        await self._render_search(message, query, self._search, "يوتيوب")
 
     async def handle_archive_search(self, message: Message) -> None:
         query = extract_archive_query(message.text)
         if query and self._archive_search is not None:
             await self._render_search(message, query, self._archive_search, "الأرشيف")
 
+    async def handle_jamendo_search(self, message: Message) -> None:
+        query = extract_jamendo_query(message.text)
+        if query and self._jamendo_search is not None:
+            await self._render_search(message, query, self._jamendo_search, "Jamendo")
+
     async def _render_search(
         self, message: Message, query: str, search: SearchTracksUseCase, source: str,
-        fallback: SearchTracksUseCase | None = None,
     ) -> None:
         requester_id = message.from_user.id if message.from_user else 0
         status_msg = await message.reply("جاري البحث... 🔍")
@@ -112,20 +125,9 @@ class YouTubeHandlers:
         try:
             tracks = await search.execute(query, limit=3)
         except YouTubeError:
-            if fallback is None:
-                with contextlib.suppress(TelegramBadRequest):
-                    await status_msg.edit_text(f"تعذّر البحث في {source} حالياً، حاول مرة أخرى لاحقاً ❌.")
-                return
-            tracks = []
-
-        if not tracks and fallback is not None:
-            source = "الأرشيف"
-            try:
-                tracks = await fallback.execute(query, limit=3)
-            except YouTubeError:
-                with contextlib.suppress(TelegramBadRequest):
-                    await status_msg.edit_text("تعذّر البحث في الأرشيف حالياً، حاول مرة أخرى لاحقاً ❌.")
-                return
+            with contextlib.suppress(TelegramBadRequest):
+                await status_msg.edit_text(f"تعذّر البحث في {source} حالياً، حاول مرة أخرى لاحقاً ❌.")
+            return
 
         if not tracks:
             with contextlib.suppress(TelegramBadRequest):
@@ -331,7 +333,7 @@ class YouTubeHandlers:
                 await status_msg.edit_text("تعذّر تحميل التسجيل حالياً، حاول لاحقاً ❌.")
         finally:
             if asset is not None:
-                self._fetch.cleanup_asset(asset.temp_dir)
+                self._fetch.cleanup_asset(video_id, asset.temp_dir)
 
     async def _finish_delivery(
         self, status_msg: Message, track_id: str, started: float, upload_started: float,

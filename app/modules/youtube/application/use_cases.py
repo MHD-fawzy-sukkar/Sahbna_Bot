@@ -50,11 +50,13 @@ class FetchAudioUseCase:
         cache: FileIdCachePort,
         timeout_seconds: int = _DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
         remote_audio: Callable[[str], RemoteAudio | None] | None = None,
+        jamendo_provider: AudioProviderPort | None = None,
     ) -> None:
         self._provider = provider
         self._cache = cache
         self._timeout_seconds = timeout_seconds
         self._remote_audio = remote_audio
+        self._jamendo = jamendo_provider
 
     def get_remote_audio(self, track_id: str) -> RemoteAudio | None:
         return self._remote_audio(track_id) if self._remote_audio else None
@@ -76,9 +78,14 @@ class FetchAudioUseCase:
         if not is_valid_track_id(video_id):
             raise VideoUnavailableError("Invalid audio track ID.")
         return await asyncio.wait_for(
-            self._provider.download_audio(video_id),
+            self._provider_for(video_id).download_audio(video_id),
             timeout=self._timeout_seconds,
         )
 
-    def cleanup_asset(self, temp_dir: Path | None) -> None:
-        self._provider.cleanup(temp_dir)
+    def cleanup_asset(self, video_id: str, temp_dir: Path | None) -> None:
+        self._provider_for(video_id).cleanup(temp_dir)
+
+    def _provider_for(self, video_id: str) -> AudioProviderPort:
+        if self._jamendo is not None and JAMENDO_TRACK_ID_PATTERN.fullmatch(video_id):
+            return self._jamendo
+        return self._provider

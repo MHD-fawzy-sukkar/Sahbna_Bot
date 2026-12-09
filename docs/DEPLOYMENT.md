@@ -29,13 +29,16 @@ Set `BOT_TOKEN` and `ENV=production` in the service's **Variables** tab. The app
 binds to `PORT` and serves `GET /health`. Check the active deployment's **Deploy
 Logs** for the startup messages and use `/ping` in Telegram to verify polling.
 
-### Jamendo on the experimental branch
+### Jamendo on Railway
 
-Set `JAMENDO_CLIENT_ID` in local `.env` or as a sealed variable on a separate
-Railway test service, using a test bot token. With no client ID, `يوت` uses
-Internet Archive. [Jamendo developer authentication](https://developer.jamendo.com/v3.0/authentication)
+Set `JAMENDO_CLIENT_ID` in local `.env` or as a sealed variable on the Railway bot service
+to enable `جيم <song title>`. [Jamendo developer authentication](https://developer.jamendo.com/v3.0/authentication)
 
 ### YouTube audio
+
+On Railway, set the sealed variable `YT_COOKIES_TXT` to a Netscape-format YouTube
+cookie file if YouTube requires verification. For local development, set `YT_COOKIES_PATH`
+to a readable file. The container includes Deno and FFmpeg for YouTube extraction.
 
 - Compare `queue_ms`, `probe_ms`, `download_ms`, and `convert_ms` in the
   `YouTube audio downloaded` log. The `Telegram audio delivered` log reports

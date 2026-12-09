@@ -35,6 +35,11 @@ def extract_archive_query(text: str | None) -> str | None:
     return (query.strip() or None) if command == "بحث" else None
 
 
+def extract_jamendo_query(text: str | None) -> str | None:
+    command, _, query = (text or "").strip().partition(" ")
+    return (query.strip() or None) if command == "جيم" else None
+
+
 def extract_youtube_video_id(query: str) -> str | None:
     """Recognize a single YouTube video URL inside an explicit download command."""
     try:

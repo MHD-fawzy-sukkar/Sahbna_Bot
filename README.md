@@ -20,16 +20,14 @@ Modular, production-ready Telegram bot built with **Python 3.11+**, **aiogram 3.
 
 ## Music search
 
-On this experimental branch, `يوت <song title>` searches Jamendo for
-downloadable Creative Commons tracks when `JAMENDO_CLIENT_ID` is configured.
-If Jamendo has no matching downloadable result or the API fails, the bot
-searches Internet Archive and labels the results accordingly. A previously
-cached YouTube link can still resend its Telegram file. Send `بحث أنت عمري ساعة`,
-`بحث الهوى سلطان جورج وسوف`, or `بحث حبيب القلب محمد عبد الوهاب` to search
-Internet Archive directly. If the curated indexes have no
+Send `يوت <song title>` to search YouTube or `يوت <YouTube video link>` to select a video directly.
+Send `جيم <song title>` to search Jamendo for downloadable Creative Commons tracks
+when `JAMENDO_CLIENT_ID` is configured. Send `بحث أنت عمري ساعة` or
+`بحث الهوى سلطان جورج وسوف` to search the Internet Archive indexes. If the curated indexes have no
 match, the bot searches Internet Archive's live audio catalog and checks the returned
 items for public MP3 files matching the title or artist. Coverage depends on the
-metadata supplied by Archive contributors.
+metadata supplied by Archive contributors. The results menu includes only recordings
+the bot can send in Telegram.
 
 Archive results show the recording duration when available. The bot asks Telegram
 to fetch eligible MP3s directly and uploads the same file if Telegram rejects the URL.
@@ -85,7 +83,7 @@ cp .env.example .env
 python -m venv .venv
 # Windows PowerShell: .venv\Scripts\Activate.ps1
 # Linux/macOS:        source .venv/bin/activate
-pip install -r requirements-dev.txt
+pip install -r requirements.txt
 python -m app.main
 ```
 

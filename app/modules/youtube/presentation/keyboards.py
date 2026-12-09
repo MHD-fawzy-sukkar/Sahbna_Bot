@@ -29,15 +29,11 @@ def build_results_keyboard(
 ) -> InlineKeyboardMarkup:
     """Build up to 3 track selection buttons plus a Cancel button."""
     rows: list[list[InlineKeyboardButton]] = []
-    for track in tracks[:3]:
+    for track in [track for track in tracks if track.can_download][:3]:
         label = f"{truncate_title(track.title)} ({format_duration(track.duration_seconds)})"
-        if track.can_download:
-            source = {"archive": " · الأرشيف", "jamendo": " · Jamendo"}.get(track.source, "")
-            callback_data = f"{CALLBACK_DOWNLOAD_PREFIX}{track.video_id}:{requester_id}"
-            button = InlineKeyboardButton(text=label + source, callback_data=callback_data)
-        else:
-            button = InlineKeyboardButton(text=label + " · افتح الأرشيف ↗", url=track.url)
-        rows.append([button])
+        source = {"archive": " · الأرشيف", "jamendo": " · Jamendo"}.get(track.source, "")
+        callback_data = f"{CALLBACK_DOWNLOAD_PREFIX}{track.video_id}:{requester_id}"
+        rows.append([InlineKeyboardButton(text=label + source, callback_data=callback_data)])
 
     rows.append(
         [

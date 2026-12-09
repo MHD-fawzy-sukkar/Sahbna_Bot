@@ -155,7 +155,7 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(provider, "_search_online", return_value=[]) as online:
             self.assertEqual(await provider.search("قارئة الفنجان"), [])
-            online.assert_awaited_once_with("قارئة الفنجان", {"قارئه", "الفنجان"}, 3)
+            online.assert_awaited_once_with("قارئة الفنجان", ["قارئه", "الفنجان"], 3)
         youtube.search.assert_not_awaited()
 
     async def test_classic_titles_match_the_specific_recordings(self) -> None:
@@ -175,26 +175,31 @@ class TestInfrastructureAdapters(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((fairuz.uploader, fairuz.duration_seconds), ("فيروز", 210))
         youtube.search.assert_not_awaited()
 
-    async def test_online_archive_links_to_oversize_recording(self) -> None:
+    async def test_online_archive_excludes_oversize_and_partial_phrase_matches(self) -> None:
         provider = ArchiveAudioProvider(MagicMock())
         response = AsyncMock()
         response.raise_for_status = MagicMock()
         response.json.return_value = {
-            "metadata": {"title": "عبد الحليم حافظ — قارئة الفنجان", "creator": "عبد الحليم حافظ"},
-            "files": [{"name": "Kariat Al Fengan.mp3", "size": "104000000", "length": "2604.83"}],
+            "metadata": {"title": "تسجيلات متنوعة"},
+            "files": [
+                {"name": "lecture.mp3", "title": "في صباح يوم الجمعة وليلة السبت", "size": "1000000"},
+                {"name": "original.mp3", "title": "في يوم وليلة", "size": "137710234"},
+                {"name": "copy.mp3", "original": "original.mp3", "title": "في يوم وليلة",
+                 "size": "9000000", "length": "3442"},
+            ],
         }
         with patch("app.modules.youtube.infrastructure.archive_provider.aiohttp.ClientSession") as client:
             session = client.return_value.__aenter__.return_value
             session.get = MagicMock()
             session.get.return_value.__aenter__.return_value = response
             with patch.object(provider, "_search_items", return_value=["archive-item"]):
-                [track] = await provider.search("قارئة الفنجان عبد الحليم حافظ")
+                [track] = await provider.search("في يوم وليلة")
 
-        self.assertEqual(track.duration_seconds, 2605)
+        self.assertEqual(track.duration_seconds, 3442)
         button = build_results_keyboard([track], requester_id=42).inline_keyboard[0][0]
-        self.assertEqual(button.url, "https://archive.org/details/archive-item")
-        self.assertIsNone(button.callback_data)
-        self.assertIsNone(provider.get_remote_audio(track.video_id))
+        self.assertIsNone(button.url)
+        self.assertEqual(parse_download_callback(button.callback_data).video_id, track.video_id)
+        self.assertTrue(provider.get_remote_audio(track.video_id).url.endswith("/copy.mp3"))
 
     def test_mp4_audio_is_remuxed_without_encoding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -538,6 +543,7 @@ class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
         self.mock_provider = MagicMock()
         self.mock_provider.search = AsyncMock()
         self.archive_provider = MagicMock(search=AsyncMock())
+        self.jamendo_provider = MagicMock(search=AsyncMock())
         self.mock_provider.download_audio = AsyncMock()
         self.mock_provider.cleanup = MagicMock(side_effect=YtDlpAudioProvider().cleanup)
         self.cache = InMemoryFileIdCache(max_entries=10)
@@ -545,6 +551,7 @@ class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
             search_use_case=SearchTracksUseCase(self.mock_provider),
             fetch_use_case=FetchAudioUseCase(self.mock_provider, self.cache),
             archive_search_use_case=SearchTracksUseCase(self.archive_provider),
+            jamendo_search_use_case=SearchTracksUseCase(self.jamendo_provider),
         )
 
     async def test_bare_trigger_replies_prompt(self) -> None:
@@ -570,6 +577,8 @@ class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
 
         await self.handlers.handle_search(msg)
         self.archive_provider.search.assert_not_awaited()
+        self.jamendo_provider.search.assert_not_awaited()
+        self.assertIn("نتائج يوتيوب", status_msg.edit_text.await_args.args[0])
         msg.reply.assert_awaited_once_with("جاري البحث... 🔍")
         status_msg.edit_text.assert_awaited_once()
         self.assertIsNotNone(status_msg.edit_text.await_args.kwargs["reply_markup"])
@@ -586,22 +595,23 @@ class TestPresentationHandlers(unittest.IsolatedAsyncioTestCase):
 
         self.archive_provider.search.assert_awaited_once_with("أنت عمري", limit=3)
         self.mock_provider.search.assert_not_awaited()
+        self.jamendo_provider.search.assert_not_awaited()
         self.assertIn("نتائج الأرشيف", status.edit_text.await_args.args[0])
 
-    async def test_music_search_falls_back_to_archive_when_jamendo_has_no_match(self) -> None:
+    async def test_jamendo_command_searches_only_jamendo(self) -> None:
         status = MagicMock(spec=Message, edit_text=AsyncMock())
-        message = MagicMock(spec=Message, text="يوت أنت عمري", reply=AsyncMock(return_value=status))
+        message = MagicMock(spec=Message, text="جيم Arabic Trap", reply=AsyncMock(return_value=status))
         message.from_user = MagicMock(spec=User, id=42)
-        self.mock_provider.search.return_value = []
-        self.archive_provider.search.return_value = [
-            YouTubeTrack("ar_0123456789abcdef", "أنت عمري", 3630, source="archive")
+        self.jamendo_provider.search.return_value = [
+            YouTubeTrack("jm_2241214", "Arabic Trap", 90, source="jamendo")
         ]
 
-        await self.handlers.handle_search(message)
+        await self.handlers.handle_jamendo_search(message)
 
-        self.mock_provider.search.assert_awaited_once_with("أنت عمري", limit=3)
-        self.archive_provider.search.assert_awaited_once_with("أنت عمري", limit=3)
-        self.assertIn("نتائج الأرشيف", status.edit_text.await_args.args[0])
+        self.jamendo_provider.search.assert_awaited_once_with("Arabic Trap", limit=3)
+        self.mock_provider.search.assert_not_awaited()
+        self.archive_provider.search.assert_not_awaited()
+        self.assertIn("نتائج Jamendo", status.edit_text.await_args.args[0])
 
     async def test_direct_link_reuses_a_cached_file_without_search(self) -> None:
         await self.cache.set("Vj35pfKvF08", "CACHED_ID", "Recording")
